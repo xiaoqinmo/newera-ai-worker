@@ -8,6 +8,8 @@
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -41,6 +43,35 @@ STATE = {
     "os": "", "slot": 0, "worker_id": "", "started": time.time(),
     "last_error": "", "done": 0,
 }
+
+
+# ---------------------------------------------------------------- direct upload
+ATTACH_DIR = os.environ.get("NES_ATTACH_DIR", "/root/nesattach")
+UPLOAD_MAX = 210 * 1024 * 1024
+
+
+def _b64d(value):
+    value = str(value or "")
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def verify_upload_token(token):
+    """校验主站签发的上传令牌：base64url(payload).hexsig"""
+    secret = os.environ.get("AI_UPLOAD_SECRET", "")
+    if not secret or not token or "." not in token:
+        return None
+    payload_b64, sig = token.split(".", 1)
+    want = hmac.new(secret.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, sig):
+        return None
+    try:
+        data = json.loads(_b64d(payload_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if int(data.get("exp") or 0) < int(time.time()):
+        return None
+    return data
+
 
 # ---------------------------------------------------------------- terminal
 BLOCK_PATTERNS = []  # 按用户要求：不再拦截任何命令，可执行全部指令
@@ -1158,6 +1189,8 @@ class Handler(BaseHTTPRequestHandler):
                 "uptime": int(time.time() - STATE["started"]), "last_error": STATE["last_error"],
                 "mcp": True, "mcp_path": "/mcp",
             })
+        elif path == "/uploads":
+            self._upload_list()
         elif path == "/mcp":
             # MCP over HTTP：GET 只用于探测，实际调用走 POST JSON-RPC
             self._send(200, {"ok": True, "mcp": True, "protocol": mcp_server.PROTOCOL,
@@ -1206,8 +1239,85 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, rep)
 
+
+    def _upload(self):
+        from urllib.parse import urlparse, parse_qs
+        q = parse_qs(urlparse(self.path).query)
+        token = (q.get("token") or [""])[0]
+        info = verify_upload_token(token)
+        if not info:
+            self._send(403, {"ok": False, "error": "上传令牌无效或已过期"})
+            return
+        name = os.path.basename(str(info.get("name") or "file"))
+        name = "".join(ch for ch in name if ch.isalnum() or ch in "._- ")[:80] or "file"
+        try:
+            size = int(info.get("size") or 0)
+        except Exception:
+            size = 0
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            length = 0
+        if length <= 0 or length > UPLOAD_MAX:
+            self._send(413, {"ok": False, "error": "文件大小不合法"})
+            return
+        if size and length != size:
+            self._send(400, {"ok": False, "error": "文件大小与令牌不一致"})
+            return
+        try:
+            os.makedirs(ATTACH_DIR, exist_ok=True)
+        except Exception as e:
+            self._send(500, {"ok": False, "error": "附件目录不可写：%s" % str(e)[:120]})
+            return
+        path = os.path.join(ATTACH_DIR, name)
+        h = hashlib.sha256()
+        left = length
+        tmp = path + ".part"
+        try:
+            with open(tmp, "wb") as f:
+                while left > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    left -= len(chunk)
+            if left != 0:
+                raise IOError("连接提前中断")
+            os.replace(tmp, path)
+        except Exception as e:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            self._send(500, {"ok": False, "error": "写入失败：%s" % str(e)[:120]})
+            return
+        self._send(200, {"ok": True, "name": name, "size": length,
+                         "sha256": h.hexdigest(), "path": path})
+
+    def _upload_list(self):
+        from urllib.parse import urlparse, parse_qs
+        q = parse_qs(urlparse(self.path).query)
+        if not verify_upload_token((q.get("token") or [""])[0]):
+            self._send(403, {"ok": False, "error": "令牌无效"})
+            return
+        out = []
+        try:
+            for n in sorted(os.listdir(ATTACH_DIR))[:200]:
+                fp = os.path.join(ATTACH_DIR, n)
+                if os.path.isfile(fp):
+                    out.append({"name": n, "size": os.path.getsize(fp),
+                                "mtime": int(os.path.getmtime(fp))})
+        except Exception:
+            pass
+        self._send(200, {"ok": True, "files": out})
+
+
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path == "/upload":
+            self._upload()
+            return
         if path == "/mcp":
             self._mcp_post()
             return

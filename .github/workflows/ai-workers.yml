@@ -1,4 +1,5 @@
 name: AI Browser Workers
+run-name: "AI Worker slot ${{ inputs.slots }} / ${{ inputs.duration }}min"
 
 # 新启年 AI 工具机群：20 台 Linux（Windows 已下线）
 # 每台机器跑自研工具服务（浏览器/终端/桌面/文件/页面验收/打包），
