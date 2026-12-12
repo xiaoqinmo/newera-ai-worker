@@ -1,0 +1,86 @@
+name: AI Browser Workers
+
+# 新启年 AI 工具机群：20 台 Linux（Windows 已下线）
+# 每台机器跑自研工具服务（浏览器/终端/桌面/文件/页面验收/打包），
+# 通过 SSH -R 把 127.0.0.1:8080 反向映射到香港 VPS 的 25001-25020 端口，
+# 主站再经 SSH -L 调度。
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "运行时长（分钟，建议 330，最大 350）"
+        required: false
+        default: "330"
+      slots:
+        description: "只启动指定槽位（逗号分隔，留空=全部 1-20）"
+        required: false
+        default: ""
+
+concurrency:
+  group: ai-workers-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.slots != '' && format('[{0}]', inputs.slots) || '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 Playwright 与 Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r worker/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: 安装云端桌面与 Chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb fluxbox scrot xdotool wmctrl xclip x11-apps mousepad pcmanfm galculator python3-tk imagemagick tesseract-ocr tesseract-ocr-chi-sim
+          sudo rm -f /usr/share/keyrings/google-chrome.gpg
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+
+      - name: 启动虚拟显示器
+        run: |
+          touch ~/.Xauthority
+          Xvfb :99 -screen 0 1920x1080x24 > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 fluxbox > /tmp/fluxbox.log 2>&1 &
+          echo "DISPLAY=:99" >> $GITHUB_ENV
+          echo "XAUTHORITY=$HOME/.Xauthority" >> $GITHUB_ENV
+          echo "BROWSER_HEADLESS=0" >> $GITHUB_ENV
+
+      - name: 写入隧道密钥
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.TUNNEL_SSH_KEY }}" > ~/.ssh/ai_worker_tunnel
+          chmod 600 ~/.ssh/ai_worker_tunnel
+
+      - name: 运行工具机 Linux #${{ matrix.slot }}
+        env:
+          AI_WORKER_TOKEN: ${{ secrets.AI_WORKER_TOKEN }}
+          AI_UPLOAD_SECRET: ${{ secrets.AI_UPLOAD_SECRET }}
+          TUNNEL_HOST: ${{ secrets.TUNNEL_HOST }}
+          TUNNEL_PORT: ${{ secrets.TUNNEL_PORT }}
+          MCP_SERVERS: none
+          MCP_JOB_TIMEOUT: "150"
+        run: |
+          python worker/agent.py \
+            --os linux \
+            --slot ${{ matrix.slot }} \
+            --duration-min ${{ github.event.inputs.duration || '330' }} \
+            --key ~/.ssh/ai_worker_tunnel \
+            --tunnel-host "${{ secrets.TUNNEL_HOST }}" \
+            --tunnel-port "${{ secrets.TUNNEL_PORT }}" \
+            --tunnel-user "tunnel${{ matrix.slot }}"
