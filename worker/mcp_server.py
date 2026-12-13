@@ -114,9 +114,11 @@ TOOLS = [
             {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     _schema("fs_manifest", "返回任务目录文件清单与体量。", {"cid": _CID}, ["cid"]),
     # ---------------- 命令执行 ----------------
-    _schema("exec_command", "在工具机上执行命令并返回退出码、stdout、stderr。",
-            {"command": {"type": "string"}, "cwd": {"type": "string"},
-             "timeout": {"type": "integer", "description": "秒，默认 30，最大 120"},
+    _schema("exec_command", "在工具机唯一项目目录 /root/neswork 执行命令并返回退出码、stdout、stderr。",
+            {"command": {"type": "string"},
+             "cwd": {"type": "string", "description": "默认 /root/neswork，不要用 /tmp/newera-projects"},
+             "timeout": {"type": "integer", "description": "秒，默认 120，最大 900；安装/编译传 900"},
+             "background": {"type": "boolean", "description": "启动网站/长期进程传 true，立即返回 pid 和日志路径"},
              "session_id": {"type": "string"}, "shell": {"type": "string"}},
             ["command"]),
     # ---------------- 浏览器 ----------------
