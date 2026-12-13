@@ -147,7 +147,9 @@ class TerminalOps:
             raise ValueError("cwd 必须位于工具机会话目录或 /root/neswork 内")
         if not os.path.isdir(real):
             os.makedirs(real, exist_ok=True)
-        return real
+        # 保留 /root/neswork 这个逻辑路径，不要把软链接解析成 /tmp/newera-projects，
+        # 否则模型和用户会看到两个目录，误以为工具跑错地方。
+        return os.path.abspath(cwd)
 
     def _env(self, s):
         env = {}
@@ -205,6 +207,9 @@ class TerminalOps:
             argv = ["/bin/bash", "-lc", cmd]
             shell_name = "bash"
 
+        env = self._env(s)
+        env["PWD"] = cwd
+        env["OLDPWD"] = cwd
         started = time.time()
         if background:
             # 启动网站/服务/长期进程：立刻 detach，工具只等 1 秒确认进程没崩。
@@ -216,7 +221,7 @@ class TerminalOps:
             log_path = os.path.join(log_dir, "nesbg-%s.log" % sid)
             try:
                 log_f = open(log_path, "ab", buffering=0)
-                p = subprocess.Popen(argv, cwd=cwd, env=self._env(s),
+                p = subprocess.Popen(argv, cwd=cwd, env=env,
                                      stdin=subprocess.DEVNULL, stdout=log_f,
                                      stderr=subprocess.STDOUT, start_new_session=True,
                                      close_fds=True)
@@ -244,7 +249,7 @@ class TerminalOps:
                     "pid": p.pid, "log_path": log_path,
                     "elapsed": round(time.time() - started, 2)}
         try:
-            p = subprocess.run(argv, cwd=cwd, env=self._env(s), capture_output=True,
+            p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=timeout)
             exit_code = p.returncode
             stdout = p.stdout or ""
