@@ -126,7 +126,10 @@ class TerminalOps:
         self._cleanup()
         sid = "t_" + uuid.uuid4().hex[:12]
         d = tempfile.mkdtemp(prefix="s_", dir=self.root)
-        self.sessions[sid] = {"dir": d, "cwd": d, "created": time.time(), "last": time.time()}
+        # 唯一项目工作目录是 /root/neswork；终端默认就在项目里，
+        # 不再让模型每次自己 cd，也不把 /tmp/newera-projects 暴露给模型。
+        work = "/root/neswork" if self.os_name != "windows" and os.path.isdir("/root/neswork") else d
+        self.sessions[sid] = {"dir": d, "cwd": work, "created": time.time(), "last": time.time()}
         return sid, self.sessions[sid]
 
     def _resolve_cwd(self, s, cwd):
@@ -137,8 +140,11 @@ class TerminalOps:
             cwd = os.path.join(s["cwd"], cwd)
         real = os.path.realpath(cwd)
         root = os.path.realpath(self.root)
-        if not (real == root or real.startswith(root + os.sep)):
-            raise ValueError("cwd 必须位于工具机会话目录内")
+        allowed = [root]
+        for extra in ("/root/neswork", "/root/nesbuild", "/root/nesshot", "/root/nesattach"):
+            allowed.append(os.path.realpath(extra))
+        if not any(real == base or real.startswith(base + os.sep) for base in allowed):
+            raise ValueError("cwd 必须位于工具机会话目录或 /root/neswork 内")
         if not os.path.isdir(real):
             os.makedirs(real, exist_ok=True)
         return real
@@ -183,7 +189,8 @@ class TerminalOps:
             s["last"] = time.time()
 
         shell = str(params.get("shell") or "").lower()
-        timeout = int(min(max(float(params.get("timeout") or 30), 3), 120))
+        timeout = int(min(max(float(params.get("timeout") or 30), 3), 900))
+        background = bool(params.get("background")) and self.os_name != "windows"
         if self.os_name == "windows":
             if shell == "powershell":
                 argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -199,6 +206,43 @@ class TerminalOps:
             shell_name = "bash"
 
         started = time.time()
+        if background:
+            # 启动网站/服务/长期进程：立刻 detach，工具只等 1 秒确认进程没崩。
+            log_dir = "/root/nesbuild" if os.path.isdir("/root/nesbuild") else s["dir"]
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+            except Exception:
+                log_dir = s["dir"]
+            log_path = os.path.join(log_dir, "nesbg-%s.log" % sid)
+            try:
+                log_f = open(log_path, "ab", buffering=0)
+                p = subprocess.Popen(argv, cwd=cwd, env=self._env(s),
+                                     stdin=subprocess.DEVNULL, stdout=log_f,
+                                     stderr=subprocess.STDOUT, start_new_session=True,
+                                     close_fds=True)
+                log_f.close()
+            except Exception as e:
+                return {"ok": False, "error": "后台启动失败：%s" % str(e)[:300], "session_id": sid}
+            s["cwd"] = cwd
+            s["last"] = time.time()
+            time.sleep(1.2)
+            rc = p.poll()
+            if rc is not None:
+                try:
+                    tail = open(log_path, encoding="utf-8", errors="replace").read()[-3000:]
+                except Exception:
+                    tail = ""
+                return {"ok": False, "action": "terminal_exec", "session_id": sid,
+                        "exit_code": rc, "stdout": tail, "stderr": "",
+                        "output": "后台进程启动后立即退出（exit %s）\n%s" % (rc, tail),
+                        "cwd": cwd, "shell": shell_name, "background": True,
+                        "log_path": log_path, "elapsed": round(time.time() - started, 2)}
+            return {"ok": True, "action": "terminal_exec", "session_id": sid,
+                    "exit_code": 0, "stdout": "", "stderr": "",
+                    "output": "已在后台启动（pid %s），日志：%s" % (p.pid, log_path),
+                    "cwd": cwd, "shell": shell_name, "background": True,
+                    "pid": p.pid, "log_path": log_path,
+                    "elapsed": round(time.time() - started, 2)}
         try:
             p = subprocess.run(argv, cwd=cwd, env=self._env(s), capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -1217,7 +1261,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         def submit(action, params):
-            return submit_job(action, params, timeout=int(os.environ.get("MCP_JOB_TIMEOUT", "150")))
+            _t = int(os.environ.get("MCP_JOB_TIMEOUT", "150"))
+            if action == "terminal_exec":
+                try:
+                    _t = max(_t, int(float((params or {}).get("timeout") or 0)) + 30)
+                except Exception:
+                    pass
+            return submit_job(action, params, timeout=min(_t, 960))
 
         def hub():
             return mcp_aggregate.start(MCP_WORKDIR, submit)
@@ -1350,9 +1400,18 @@ class Handler(BaseHTTPRequestHandler):
         except queue.Full:
             self._send(429, {"ok": False, "error": "worker busy"})
             return
-        if not job["event"].wait(timeout=150):
-            self._send(504, {"ok": False, "error": "worker job timeout"})
-            return
+        try:
+            _wait = 150
+            if (body.get("action") or "") == "terminal_exec":
+                try:
+                    _wait = max(150, int(float((body.get("params") or {}).get("timeout") or 0)) + 30)
+                except Exception:
+                    pass
+            if not job["event"].wait(timeout=min(_wait, 960)):
+                self._send(504, {"ok": False, "error": "worker job timeout"})
+                return
+        except Exception:
+            pass
         self._send(200, job.get("result") or {"ok": False, "error": "no result"})
 
 
