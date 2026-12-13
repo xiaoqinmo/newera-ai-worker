@@ -232,14 +232,25 @@ class TerminalOps:
             s["last"] = time.time()
             time.sleep(1.2)
             rc = p.poll()
-            if rc is not None:
+            if rc is not None and rc != 0:
                 try:
                     tail = open(log_path, encoding="utf-8", errors="replace").read()[-3000:]
                 except Exception:
                     tail = ""
                 return {"ok": False, "action": "terminal_exec", "session_id": sid,
                         "exit_code": rc, "stdout": tail, "stderr": "",
-                        "output": "后台进程启动后立即退出（exit %s）\n%s" % (rc, tail),
+                        "output": "后台进程启动失败（exit %s）\n%s" % (rc, tail),
+                        "cwd": cwd, "shell": shell_name, "background": True,
+                        "log_path": log_path, "elapsed": round(time.time() - started, 2)}
+            if rc == 0:
+                # 命令自己带了 & / nohup：bash 已退出，但后台子进程可能还在，按成功返回。
+                try:
+                    tail = open(log_path, encoding="utf-8", errors="replace").read()[-1500:]
+                except Exception:
+                    tail = ""
+                return {"ok": True, "action": "terminal_exec", "session_id": sid,
+                        "exit_code": 0, "stdout": tail, "stderr": "",
+                        "output": "后台命令已提交（shell 已退出），日志：%s" % log_path,
                         "cwd": cwd, "shell": shell_name, "background": True,
                         "log_path": log_path, "elapsed": round(time.time() - started, 2)}
             return {"ok": True, "action": "terminal_exec", "session_id": sid,
