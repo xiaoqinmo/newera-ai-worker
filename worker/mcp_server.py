@@ -26,6 +26,7 @@ _ACTION = {
     "fs_search": "project_search",
     "fs_read_all": "project_read_all",
     "fs_manifest": "project_manifest",
+    "fs_bundle": "project_bundle",
     # 命令执行
     "exec_command": "terminal_exec",
     # 浏览器
@@ -113,6 +114,8 @@ TOOLS = [
     _schema("fs_read_all", "一次读取任务目录全部文件（受 max_chars 限制）。",
             {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     _schema("fs_manifest", "返回任务目录文件清单与体量。", {"cid": _CID}, ["cid"]),
+    _schema("fs_bundle", "一次返回任务目录全部文本文件内容（过滤依赖目录/二进制），供主站回写缓存。",
+            {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     # ---------------- 命令执行 ----------------
     _schema("exec_command", "在工具机唯一项目目录 /root/neswork 执行命令并返回退出码、stdout、stderr。",
             {"command": {"type": "string"},
