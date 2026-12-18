@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -34,7 +35,7 @@ import mcp_aggregate  # noqa: E402
 # MCP 聚合网关：Playwright MCP + Filesystem MCP + Desktop Commander MCP + 原生工具
 MCP_WORKDIR = os.path.abspath(os.path.join(tempfile.gettempdir(), "newera-projects"))
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 STOP = threading.Event()
 JOBS = queue.Queue(maxsize=8)
 SERVICES = {"ops": None}
@@ -42,7 +43,58 @@ STATE = {
     "busy": False, "job": "", "sessions": 0,
     "os": "", "slot": 0, "worker_id": "", "started": time.time(),
     "last_error": "", "done": 0,
+    "run_id": os.environ.get("GITHUB_RUN_ID", ""),
 }
+
+# ---------------------------------------------------------------- 实时日志缓冲
+_LOG_LOCK = threading.Lock()
+_LOG_LINES = []
+_LOG_SEQ = [0]
+_LOG_MAX = 1500
+_SKIP_LOG_RE = re.compile(r'"\s*(GET|POST|PUT|HEAD|OPTIONS|DELETE)\s+/')
+
+
+def _capture_log(text):
+    line = str(text).rstrip("\n")
+    if not line.strip() or _SKIP_LOG_RE.search(line):
+        return
+    with _LOG_LOCK:
+        _LOG_SEQ[0] += 1
+        _LOG_LINES.append([_LOG_SEQ[0], time.strftime("%H:%M:%S"), line[:500]])
+        if len(_LOG_LINES) > _LOG_MAX:
+            del _LOG_LINES[:300]
+
+
+class _LogTee:
+    """把 stdout/stderr 同时写进内存环形缓冲，供主站 /log 实时拉取。"""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        try:
+            self._stream.write(data)
+        except Exception:
+            pass
+        try:
+            for part in str(data).splitlines():
+                _capture_log(part)
+        except Exception:
+            pass
+        return len(data)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+sys.stdout = _LogTee(sys.stdout)
+sys.stderr = _LogTee(sys.stderr)
 
 
 # ---------------------------------------------------------------- direct upload
@@ -1248,7 +1300,20 @@ class Handler(BaseHTTPRequestHandler):
                 "sessions": STATE["sessions"], "done": STATE["done"],
                 "uptime": int(time.time() - STATE["started"]), "last_error": STATE["last_error"],
                 "mcp": True, "mcp_path": "/mcp",
+                "run_id": STATE["run_id"], "started_at": int(STATE["started"]),
             })
+        elif path == "/log":
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                since = int((qs.get("since") or ["0"])[0] or 0)
+                limit = max(1, min(600, int((qs.get("limit") or ["200"])[0] or 200)))
+            except Exception:
+                since, limit = 0, 200
+            with _LOG_LOCK:
+                items = [x for x in _LOG_LINES if x[0] > since][:limit]
+                last = _LOG_SEQ[0]
+            self._send(200, {"ok": True, "last": last,
+                             "lines": ["%s %s" % (x[1], x[2]) for x in items]})
         elif path == "/uploads":
             self._upload_list()
         elif path == "/mcp":
