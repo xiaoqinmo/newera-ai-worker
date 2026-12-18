@@ -296,7 +296,11 @@ def build_hub(workdir):
         env_common["DISPLAY"] = os.environ["DISPLAY"]
 
     if "browser" in enabled:
-        extra = ["--isolated", "--no-sandbox"]
+        # Playwright MCP 默认导航超时 60 秒，页面卡住会一直干等到超时；这里收紧到可配置值
+        nav_to = (os.environ.get("MCP_NAV_TIMEOUT") or "30000").strip()
+        act_to = (os.environ.get("MCP_ACTION_TIMEOUT") or "8000").strip()
+        extra = ["--isolated", "--no-sandbox",
+                 "--timeout-navigation", nav_to, "--timeout-action", act_to]
         if os.environ.get("MCP_BROWSER", "").strip():
             extra += ["--browser", os.environ["MCP_BROWSER"].strip()]
         hub.add(StdioMCP("browser", _launcher("@playwright/mcp@latest", "playwright-mcp",
@@ -390,7 +394,14 @@ def handle(msg, start_hub):
             out = {"ok": False, "error": ("MCP 调用异常：" + str(e))[:400]}
         text = out.get("text") or out.get("content") or out.get("error") or ""
         if not text:
-            text = json.dumps(out, ensure_ascii=False)[:200000]
+            if isinstance(out.get("files"), dict):
+                # 文件内容只放在 structuredContent 里传一份，避免大项目 JSON 再序列化一遍
+                text = "已读取 %d 个项目文件" % len(out["files"])
+            elif out.get("screenshot_b64"):
+                text = "已截图（见 structuredContent.screenshot_b64）"
+            else:
+                slim = {k: v for k, v in out.items() if k != "screenshot_b64"}
+                text = json.dumps(slim, ensure_ascii=False)[:200000]
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "content": [{"type": "text", "text": str(text)[:200000]}],
             "isError": not bool(out.get("ok", True)),
