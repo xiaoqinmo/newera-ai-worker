@@ -940,6 +940,15 @@ class DesktopOps:
 
 
 # ---------------------------------------------------------------- project files
+PROJECT_SKIP_DIRS = {
+    "node_modules", ".git", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".cache",
+    ".npm", ".yarn", ".pytest_cache", "site-packages", ".turbo", "bower_components",
+    ".gradle", ".idea", ".vscode",
+}
+PROJECT_SKIP_EXT = (".bin", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+                    ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".mov", ".sqlite", ".db")
+
+
 class ProjectOps:
     """工具机上的项目工作目录：每台机器保存一份任务工作副本。"""
 
@@ -1041,10 +1050,20 @@ class ProjectOps:
         with self.lock:
             d = self._dir(cid)
             out = []
-            for root, _dirs, names in os.walk(d):
+            for root, dirs, names in os.walk(d):
+                dirs[:] = [x for x in dirs if x not in PROJECT_SKIP_DIRS]
                 for name in names:
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, d).replace("\\", "/")
+                    if rel.lower().endswith(PROJECT_SKIP_EXT):
+                        continue
+                    try:
+                        size = os.path.getsize(full)
+                    except Exception:
+                        continue
+                    if size > 1500000:
+                        out.append({"path": rel, "lines": 0, "chars": size})
+                        continue
                     try:
                         text = open(full, encoding="utf-8", errors="replace").read()
                     except Exception:
@@ -1171,10 +1190,13 @@ class ProjectOps:
         with self.lock:
             d = self._dir(cid)
             out = []
-            for root, _dirs, names in os.walk(d):
+            for root, dirs, names in os.walk(d):
+                dirs[:] = [x for x in dirs if x not in PROJECT_SKIP_DIRS]
                 for name in names:
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, d).replace("\\", "/")
+                    if rel.lower().endswith(PROJECT_SKIP_EXT):
+                        continue
                     try:
                         body = open(full, encoding="utf-8", errors="replace").read()
                     except Exception:
@@ -1183,6 +1205,40 @@ class ProjectOps:
                                 "chars": len(body)})
         return {"ok": True, "action": "project_manifest",
                 "files": sorted(out, key=lambda x: x["path"])}
+
+    def bundle(self, params):
+        """一次返回项目里的全部文本文件（过滤依赖目录/二进制），主站回写缓存一次往返搞定。"""
+        cid = params.get("cid") or ""
+        try:
+            cap = int(params.get("max_chars") or 400000)
+        except Exception:
+            cap = 400000
+        cap = max(1000, min(cap, 800000))
+        files = {}
+        total = 0
+        truncated = False
+        with self.lock:
+            d = self._dir(cid)
+            for root, dirs, names in os.walk(d):
+                dirs[:] = sorted(x for x in dirs if x not in PROJECT_SKIP_DIRS)
+                for name in sorted(names):
+                    full = os.path.join(root, name)
+                    rel = os.path.relpath(full, d).replace("\\", "/")
+                    if rel.lower().endswith(PROJECT_SKIP_EXT):
+                        continue
+                    try:
+                        if os.path.getsize(full) > 500000:
+                            continue
+                        body = open(full, encoding="utf-8", errors="replace").read()
+                    except Exception:
+                        continue
+                    if total + len(body) > cap:
+                        truncated = True
+                        continue
+                    files[rel] = body
+                    total += len(body)
+        return {"ok": True, "action": "project_bundle", "files": files,
+                "count": len(files), "chars": total, "truncated": truncated}
 
     def run(self, action, params):
         with self.lock:
@@ -1193,6 +1249,7 @@ class ProjectOps:
                     "project_search": self.search, "project_edit": self.edit,
                     "project_delete": self.delete, "project_read_all": self.read_all,
                     "project_manifest": self.manifest,
+                    "project_bundle": self.bundle,
                 }.get(action)
                 if not fn:
                     return {"ok": False, "error": "不支持的项目文件动作: %s" % action}
