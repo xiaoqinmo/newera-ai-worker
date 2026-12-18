@@ -71,6 +71,7 @@ jobs:
       - name: 运行工具机 Linux #${{ matrix.slot }}
         env:
           AI_WORKER_TOKEN: ${{ secrets.AI_WORKER_TOKEN }}
+          AI_UPLOAD_SECRET: ${{ secrets.AI_UPLOAD_SECRET }}
           TUNNEL_HOST: ${{ secrets.TUNNEL_HOST }}
           TUNNEL_PORT: ${{ secrets.TUNNEL_PORT }}
           MCP_SERVERS: none
