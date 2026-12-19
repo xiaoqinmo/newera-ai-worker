@@ -8,6 +8,7 @@
 """
 import base64
 import os
+import random
 import re
 import threading
 import time
@@ -246,6 +247,126 @@ ELEMENTS_JS = r"""
     }
   }
   return out;
+}
+"""
+
+
+CAPTCHA_JS = r"""
+(sel) => {
+  const vis = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 2 && r.height > 2 && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
+    } catch (e) { return false; }
+  };
+  const rect = (el) => { const r = el.getBoundingClientRect(); return {x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)}; };
+  const esc = (s) => { try { return CSS.escape(s); } catch (e) { return String(s).replace(/[^A-Za-z0-9_-]/g, '\\$&'); } };
+  const nodeSel = (el) => {
+    if (el.id) return '#' + esc(el.id);
+    const tag = el.tagName.toLowerCase();
+    const cls = String(el.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 2);
+    if (cls.length) return tag + '.' + cls.map(esc).join('.');
+    return tag;
+  };
+  const bodyText = document.body ? (document.body.innerText || '') : '';
+  const textHit = /验证您是真人|请验证您是真人|请完成.{0,6}验证|人机验证|安全验证|滑动验证|拖动滑块|向右滑动|verify you are human|verify you.re human|are you a robot|i.m not a robot|human verification|captcha/i.test(bodyText);
+  let root = null;
+  if (sel) { try { root = document.querySelector(sel); } catch (e) {} }
+  const scope = root || document;
+  const containers = [];
+  const csel = '[id*="captcha" i],[class*="captcha" i],[id*="geetest" i],[class*="geetest" i],[id*="nc_1" i],[class*="nc_wrapper" i],[class*="nc-container" i],[class*="tcaptcha" i],[id*="tcaptcha" i],[class*="turnstile" i],[class*="hcaptcha" i],[class*="recaptcha" i],[class*="verify" i],[id*="verify" i]';
+  try {
+    for (const el of scope.querySelectorAll(csel)) {
+      if (!vis(el)) continue;
+      containers.push({selector: nodeSel(el), id: el.id || '', cls: String(el.className || '').slice(0, 80), box: rect(el)});
+      if (containers.length >= 12) break;
+    }
+  } catch (e) {}
+  const frames = [];
+  try {
+    for (const fr of document.querySelectorAll('iframe')) {
+      if (!vis(fr)) continue;
+      const sig = (fr.src || '') + ' ' + (fr.name || '') + ' ' + (fr.title || '');
+      if (/captcha|challenge|verify|recaptcha|hcaptcha|turnstile|验证/i.test(sig)) {
+        frames.push({src: (fr.src || '').slice(0, 160), title: (fr.title || '').slice(0, 60), box: rect(fr)});
+      }
+    }
+  } catch (e) {}
+  let checkbox = null;
+  try {
+    const cbs = [...scope.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].filter(vis);
+    if (cbs.length && (textHit || containers.length || frames.length)) {
+      const el = cbs[0];
+      const r = el.getBoundingClientRect();
+      checkbox = {selector: nodeSel(el), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), box: rect(el)};
+    }
+  } catch (e) {}
+  let textBox = null;
+  if (!checkbox) {
+    try {
+      let best = null;
+      for (const el of scope.querySelectorAll('button, a, label, div, span, p')) {
+        if (!vis(el)) continue;
+        const t = (el.innerText || '').trim();
+        if (!t || t.length > 60) continue;
+        if (!/验证您是真人|verify you are human|verify you.re human|i.m not a robot|我不是机器人|请验证/i.test(t)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 30 || r.width > 650 || r.height < 16 || r.height > 160) continue;
+        if (!best || r.width * r.height < best.area) {
+          best = {area: r.width * r.height, selector: nodeSel(el), box: rect(el),
+                  x: Math.round(r.left + Math.min(24, r.width / 4)), y: Math.round(r.top + r.height / 2)};
+        }
+      }
+      if (best) textBox = best;
+    } catch (e) {}
+  }
+  let slider = null;
+  try {
+    const cands = [];
+    const addEl = (el, via) => {
+      if (!el || !vis(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 10 || r.width > 140 || r.height < 10 || r.height > 100) return;
+      let p = el.parentElement, track = null;
+      for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+        const pr = p.getBoundingClientRect();
+        if (pr.width >= r.width * 1.8 && pr.width <= 900 && pr.height >= r.height * 0.6 && pr.height <= 190) {
+          track = {x: Math.round(pr.left), y: Math.round(pr.top), w: Math.round(pr.width), h: Math.round(pr.height)};
+          break;
+        }
+      }
+      cands.push({selector: nodeSel(el), via: via, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), box: rect(el), track: track});
+    };
+    const sels = ['.geetest_slider_button', '.geetest_slider_knob', '.geetest_holder .geetest_slider_button',
+      '.nc_iconfont.btn_slide', '.btn_slide', '#nc_1_n1z', '.slider-btn', '.slider-button', '.verify-slider-btn',
+      '[class*="slide-verify"] [class*="btn"]', '[class*="slideVerify"] [class*="btn"]',
+      '[class*="slider"] [class*="btn"]', '[class*="slider"] [class*="handle"]', '[class*="slider"] [class*="knob"]',
+      '[class*="slider"] [class*="thumb"]', '[class*="slider"] [class*="block"]', '[class*="slide"] [class*="btn"]',
+      '[class*="slide"] [class*="handle"]', '[class*="drag"] [class*="btn"]', '[class*="captcha"] [class*="btn"]',
+      '[class*="verify"] [class*="btn"]', '[class*="verify"] [class*="slider"]'];
+    for (const s of sels) {
+      try { for (const el of scope.querySelectorAll(s)) addEl(el, s); } catch (e) {}
+    }
+    if (!cands.length) {
+      try {
+        for (const el of scope.querySelectorAll('div, span, a, button')) {
+          if (!vis(el)) continue;
+          const c = String(el.className || '') + ' ' + (el.id || '');
+          if (/slide|slider|drag|handle|knob|thumb/i.test(c)) addEl(el, 'generic');
+        }
+      } catch (e) {}
+    }
+    if (cands.length) {
+      cands.sort((a, b) => (a.box.w * a.box.h) - (b.box.w * b.box.h));
+      slider = cands[0];
+    }
+  } catch (e) {}
+  const sliderReal = Boolean(slider && (slider.via !== 'generic' || textHit || containers.length || frames.length));
+  if (!sliderReal) slider = null;
+  const present = Boolean(textHit || containers.length || frames.length || slider);
+  return {present: present, text_hit: textHit, containers: containers.slice(0, 6), frames: frames.slice(0, 4),
+          checkbox: checkbox, text_box: textBox, slider: slider};
 }
 """
 
@@ -783,6 +904,143 @@ class BrowserOps:
         self._close_session(sid)
         return {"ok": True, "action": "close", "session_id": sid, "page": {}, "screenshot_b64": None}
 
+    # ---------- captcha verify ----------
+    def _detect_captcha(self, page, selector=""):
+        try:
+            d = page.evaluate(CAPTCHA_JS, selector or None) or {}
+        except Exception:
+            d = {}
+        return d if isinstance(d, dict) else {}
+
+    def _squash_captcha(self, page, rounds=3):
+        """自动处理常见人机验证：复选框 / 点击文字验证 / 滑块拖动 / 常见验证 iframe 点击。"""
+        methods = []
+        attempts = 0
+        last = self._detect_captcha(page)
+        for _ in range(rounds):
+            d = last
+            if not d.get("present"):
+                break
+            acted = False
+            cb = d.get("checkbox")
+            tb = d.get("text_box")
+            sl = d.get("slider")
+            frames = d.get("frames") or []
+            if cb:
+                try:
+                    sel = cb.get("selector") or ""
+                    if sel and sel != "input":
+                        try:
+                            page.locator(sel).first.click(timeout=1200)
+                        except Exception:
+                            page.mouse.click(float(cb.get("x") or 0), float(cb.get("y") or 0))
+                    else:
+                        page.mouse.move(float(cb.get("x") or 0), float(cb.get("y") or 0))
+                        page.mouse.click(float(cb.get("x") or 0), float(cb.get("y") or 0))
+                    methods.append("checkbox")
+                    acted = True
+                except Exception:
+                    pass
+            elif tb:
+                try:
+                    page.mouse.move(float(tb.get("x") or 0), float(tb.get("y") or 0))
+                    page.mouse.click(float(tb.get("x") or 0), float(tb.get("y") or 0))
+                    methods.append("text_click")
+                    acted = True
+                except Exception:
+                    pass
+            elif sl:
+                try:
+                    box = sl.get("box") or {}
+                    track = sl.get("track") or {}
+                    sx, sy = float(sl.get("x") or 0), float(sl.get("y") or 0)
+                    if track and track.get("w"):
+                        tx = float(track["x"]) + float(track["w"]) - float(box.get("w") or 0) / 2 - 2
+                    else:
+                        tx = sx + 260
+                    if tx <= sx + 12:
+                        tx = sx + 260
+                    page.mouse.move(sx, sy)
+                    page.mouse.down()
+                    steps = 30
+                    for i in range(1, steps + 1):
+                        t = i / steps
+                        ease = 1 - (1 - t) * (1 - t)
+                        x = sx + (tx - sx) * ease + (random.uniform(-1.3, 1.3) if i < steps else 0)
+                        y = sy + random.uniform(-1.5, 1.5)
+                        page.mouse.move(x, y)
+                        page.wait_for_timeout(random.randint(12, 26))
+                    page.wait_for_timeout(random.randint(160, 260))
+                    page.mouse.up()
+                    methods.append("slider")
+                    acted = True
+                except Exception:
+                    pass
+            elif frames:
+                fr = frames[0]
+                box = fr.get("box") or {}
+                try:
+                    fx = float(box.get("x") or 0) + min(28.0, max(18.0, float(box.get("w") or 60) * 0.1))
+                    fy = float(box.get("y") or 0) + float(box.get("h") or 40) / 2
+                    page.mouse.move(fx, fy)
+                    page.mouse.click(fx, fy)
+                    methods.append("frame_click")
+                    acted = True
+                except Exception:
+                    pass
+            if not acted:
+                break
+            attempts += 1
+            # 点完/拖完等一下，看验证是否消失（可能刷新出第二种验证，如点完复选框出滑块）
+            for _j in range(6):
+                try:
+                    page.wait_for_timeout(300)
+                except Exception:
+                    pass
+                last = self._detect_captcha(page)
+                if not last.get("present"):
+                    return {"present": False, "methods": methods, "attempts": attempts, "detected": last}
+            if methods and methods[-1] == "slider":
+                # 滑块可能差几个像素没对齐：稍微再补一次
+                sl2 = last.get("slider")
+                if sl2 and sl2.get("box"):
+                    try:
+                        page.mouse.move(float(sl2.get("x") or 0), float(sl2.get("y") or 0))
+                        page.mouse.down()
+                        page.mouse.move(float(sl2.get("x") or 0) + 18, float(sl2.get("y") or 0), steps=6)
+                        page.mouse.up()
+                        page.wait_for_timeout(500)
+                        last = self._detect_captcha(page)
+                        if not last.get("present"):
+                            return {"present": False, "methods": methods, "attempts": attempts, "detected": last}
+                    except Exception:
+                        pass
+        return {"present": bool(last.get("present")), "methods": methods, "attempts": attempts,
+                "detected": last}
+
+    def verify(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        before = self._detect_captcha(page, selector)
+        had = bool(before.get("present"))
+        out = {"present": False, "methods": [], "attempts": 0, "detected": before}
+        if had:
+            out = self._squash_captcha(page, rounds=3)
+        self._after(page, 500)
+        data, shot = self._snapshot(page)
+        kinds = []
+        if before.get("checkbox"): kinds.append("checkbox")
+        if before.get("text_box"): kinds.append("text")
+        if before.get("slider"): kinds.append("slider")
+        if before.get("frames"): kinds.append("iframe")
+        if had and not kinds: kinds.append("text_hint")
+        verified = not bool(out.get("present"))
+        return {"ok": True, "action": "verify", "session_id": params.get("session_id"),
+                "had_captcha": had, "verified": verified, "present": bool(out.get("present")),
+                "method": "+".join(out.get("methods") or []), "attempts": out.get("attempts") or 0,
+                "detected": kinds, "page": data, "screenshot_b64": shot}
+
     # ---------- entry ----------
     def run(self, action, params=None):
         params = dict(params or {})
@@ -791,7 +1049,7 @@ class BrowserOps:
                 fn = getattr(self, action, None)
                 if action not in ("navigate", "screenshot", "click", "type", "press",
                                   "scroll", "back", "close", "hover", "drag", "swipe",
-                                  "select", "wait", "info") or fn is None:
+                                  "select", "wait", "info", "verify") or fn is None:
                     return {"ok": False, "action": action, "error": "不支持的工具动作: %s" % action}
                 out = fn(params)
                 out["sessions"] = len(self._sessions)
