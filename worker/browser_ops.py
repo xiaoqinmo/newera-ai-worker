@@ -16,6 +16,10 @@ import uuid
 MAX_TEXT = 8000
 MAX_LINKS = 40
 SHOT_QUALITY = 72
+try:
+    ACTION_TIMEOUT_MS = int(os.environ.get("BROWSER_ACTION_TIMEOUT", "6000") or 6000)
+except Exception:
+    ACTION_TIMEOUT_MS = 6000
 
 BLOCKED_SCHEMES = ("file:", "chrome:", "chrome-extension:", "devtools:", "javascript:", "data:")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -198,6 +202,54 @@ SNAPSHOT_JS = """
 """
 
 
+ELEMENTS_JS = r"""
+(max) => {
+  const esc = (s) => { try { return CSS.escape(s); } catch (e) { return String(s).replace(/[^A-Za-z0-9_-]/g, '\\$&'); } };
+  const vis = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
+    } catch (e) { return false; }
+  };
+  const mkSel = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return '#' + esc(el.id);
+    const name = el.getAttribute('name');
+    if (name) return tag + '[name="' + name.replace(/"/g, '\\"') + '"]';
+    const ph = el.getAttribute('placeholder');
+    if (ph) return tag + '[placeholder="' + ph.replace(/"/g, '\\"') + '"]';
+    const al = el.getAttribute('aria-label');
+    if (al) return tag + '[aria-label="' + al.replace(/"/g, '\\"') + '"]';
+    const tp = el.getAttribute('type');
+    if (tp && tag === 'input') return 'input[type="' + tp + '"]';
+    return tag;
+  };
+  const out = [];
+  const groups = ['input, textarea, select', 'button, [role="button"], [role="searchbox"]', 'a[href]'];
+  for (const g of groups) {
+    let nodes = [];
+    try { nodes = document.querySelectorAll(g); } catch (e) { continue; }
+    for (const el of nodes) {
+      if (out.length >= max) break;
+      const tp = (el.getAttribute('type') || '').toLowerCase();
+      if (tp === 'hidden') continue;
+      if (!vis(el)) continue;
+      const r = el.getBoundingClientRect();
+      const tag = el.tagName.toLowerCase();
+      let raw = el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+      raw = String(raw).trim().replace(/\s+/g, ' ').slice(0, 40);
+      if (tag === 'a' && !raw) continue;
+      out.push({selector: mkSel(el), tag: tag, type: tp, id: el.id || '', name: el.getAttribute('name') || '',
+                placeholder: el.getAttribute('placeholder') || '', text: raw,
+                x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
+    }
+  }
+  return out;
+}
+"""
+
+
 def _clean_url(url: str) -> str:
     url = (url or "").strip()
     if not url:
@@ -228,6 +280,53 @@ def shared_playwright():
         from playwright.sync_api import sync_playwright
         _PW = sync_playwright().start()
     return _PW
+
+
+def _hint_text(page, limit=6):
+    """列出当前页面上真实可交互元素的选择器，selector 超时时直接告诉模型。"""
+    try:
+        els = page.evaluate(ELEMENTS_JS, limit) or []
+    except Exception:
+        return ""
+    parts = []
+    for e in els[:limit]:
+        sel = (e.get("selector") or "").strip()
+        if not sel:
+            continue
+        label = (e.get("text") or e.get("placeholder") or "").strip().replace("\n", " ")[:14]
+        item = sel + (("(" + label + ")") if label else "")
+        if item not in parts:
+            parts.append(item)
+    return "；".join(parts)[:260]
+
+
+def _timeout_error(page, what, desc, ms):
+    hint = _hint_text(page, 6)
+    msg = "在 %d 毫秒内没找到元素（%s=%s）。页面可能没有这个元素或还没加载。" % (ms, what, str(desc)[:80])
+    if hint:
+        msg += "当前页面可交互元素：" + hint
+    msg += "。请改用以上真实选择器、text 或 x/y 坐标，或先调用 browser_info 获取元素清单；不要重复同一个 selector。"
+    return ValueError(msg[:900])
+
+
+def _locator(page, selector="", text=""):
+    selector = (selector or "").strip()
+    text = (text or "").strip()
+    if selector:
+        return page.locator(selector).first, "selector", selector
+    if text:
+        # 按文字定位时优先点可交互元素（按钮/链接/标签），避免点到同名的标题或普通文字
+        try:
+            clickable = page.locator(
+                "button, a[href], [role='button'], [role='link'], [role='menuitem'], "
+                "[role='tab'], input[type='submit'], input[type='button'], label, summary"
+            ).filter(has_text=text)
+            if clickable.count() > 0:
+                return clickable.first, "text", text
+        except Exception:
+            pass
+        return page.get_by_text(text, exact=False).first, "text", text
+    return None, "", ""
 
 
 class BrowserOps:
@@ -409,12 +508,25 @@ class BrowserOps:
         s = self._get(params.get("session_id") or "")
         page = s["page"]
         selector = (params.get("selector") or "").strip()
-        if selector:
-            page.click(selector, timeout=int(params.get("timeout") or 15000))
+        text = (params.get("text") or "").strip()
+        ms = int(params.get("timeout") or ACTION_TIMEOUT_MS)
+        if selector or text:
+            loc, kind, val = _locator(page, selector, text)
+            try:
+                loc.wait_for(state="visible", timeout=ms)
+                try:
+                    loc.scroll_into_view_if_needed(timeout=min(ms, 3000))
+                except Exception:
+                    pass
+                loc.click(timeout=ms)
+            except Exception as e:
+                if "Timeout" in (str(e) or e.__class__.__name__) or "timeout" in (str(e) or "").lower():
+                    raise _timeout_error(page, kind, val, ms)
+                raise ValueError(("点击失败（%s=%s）：%s" % (kind, val[:60], str(e)[:180]))[:400])
         elif params.get("x") is not None and params.get("y") is not None:
             page.mouse.click(float(params["x"]), float(params["y"]))
         else:
-            raise ValueError("需要 selector 或 x/y 坐标")
+            raise ValueError("需要 selector、text 或 x/y 坐标")
         self._after(page)
         data, shot = self._snapshot(page)
         return {"ok": True, "action": "click", "session_id": params.get("session_id"),
@@ -427,8 +539,20 @@ class BrowserOps:
         if not text:
             raise ValueError("text 不能为空")
         selector = (params.get("selector") or "").strip()
+        ms = int(params.get("timeout") or ACTION_TIMEOUT_MS)
         if selector:
-            page.fill(selector, text, timeout=int(params.get("timeout") or 15000))
+            loc = page.locator(selector).first
+            try:
+                loc.wait_for(state="visible", timeout=ms)
+                loc.fill(text, timeout=ms)
+            except Exception as e:
+                msg = str(e) or e.__class__.__name__
+                if "Timeout" in msg or "timeout" in msg.lower():
+                    raise _timeout_error(page, "selector", selector, ms)
+                raise ValueError(("输入失败（selector=%s）：%s" % (selector[:60], msg[:180]))[:400])
+        elif params.get("x") is not None and params.get("y") is not None:
+            page.mouse.click(float(params["x"]), float(params["y"]))
+            page.keyboard.type(text)
         else:
             page.keyboard.type(text)
         if params.get("submit"):
@@ -437,6 +561,194 @@ class BrowserOps:
         data, shot = self._snapshot(page)
         return {"ok": True, "action": "type", "session_id": params.get("session_id"),
                 "page": data, "screenshot_b64": shot}
+
+    def hover(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        text = (params.get("text") or "").strip()
+        if not selector and not text:
+            raise ValueError("browser_hover 需要 selector 或 text")
+        ms = int(params.get("timeout") or ACTION_TIMEOUT_MS)
+        loc, kind, val = _locator(page, selector, text)
+        try:
+            loc.wait_for(state="visible", timeout=ms)
+            loc.hover(timeout=ms)
+        except Exception as e:
+            msg = str(e) or e.__class__.__name__
+            if "Timeout" in msg or "timeout" in msg.lower():
+                raise _timeout_error(page, kind, val, ms)
+            raise ValueError(("悬停失败（%s=%s）：%s" % (kind, val[:60], msg[:180]))[:400])
+        self._after(page, 500)
+        data, shot = self._snapshot(page)
+        return {"ok": True, "action": "hover", "session_id": params.get("session_id"),
+                "page": data, "screenshot_b64": shot}
+
+    def drag(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        text = (params.get("text") or "").strip()
+        ms = int(params.get("timeout") or ACTION_TIMEOUT_MS)
+        if selector or text:
+            loc, kind, val = _locator(page, selector, text)
+            try:
+                loc.wait_for(state="visible", timeout=ms)
+                box = loc.bounding_box() or {}
+            except Exception as e:
+                if "Timeout" in (str(e) or ""):
+                    raise _timeout_error(page, kind, val, ms)
+                raise
+            sx = box.get("x", 0) + box.get("width", 0) / 2
+            sy = box.get("y", 0) + box.get("height", 0) / 2
+        elif params.get("x") is not None and params.get("y") is not None:
+            sx, sy = float(params["x"]), float(params["y"])
+        else:
+            raise ValueError("browser_drag 需要起点 selector/text 或 x/y 坐标")
+        to_sel = (params.get("to_selector") or "").strip()
+        to_text = (params.get("to_text") or "").strip()
+        if to_sel or to_text:
+            eloc, tk, tv = _locator(page, to_sel, to_text)
+            try:
+                eloc.wait_for(state="visible", timeout=ms)
+                ebox = eloc.bounding_box() or {}
+            except Exception:
+                raise _timeout_error(page, tk, tv, ms)
+            ex = ebox.get("x", 0) + ebox.get("width", 0) / 2
+            ey = ebox.get("y", 0) + ebox.get("height", 0) / 2
+        else:
+            ex = float(params["to_x"]) if params.get("to_x") is not None else sx + 260
+            ey = float(params["to_y"]) if params.get("to_y") is not None else sy
+        try:
+            steps = max(2, min(60, int(params.get("steps") or 20)))
+        except Exception:
+            steps = 20
+        page.mouse.move(sx, sy)
+        page.mouse.down()
+        for i in range(1, steps + 1):
+            page.mouse.move(sx + (ex - sx) * i / steps, sy + (ey - sy) * i / steps)
+            try:
+                page.wait_for_timeout(12)
+            except Exception:
+                pass
+        page.mouse.up()
+        self._after(page, 600)
+        data, shot = self._snapshot(page)
+        return {"ok": True, "action": "drag", "session_id": params.get("session_id"),
+                "page": data, "screenshot_b64": shot}
+
+    def swipe(self, params):
+        return self.drag(params)
+
+    def select(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        if not selector:
+            raise ValueError("browser_select 需要 selector")
+        ms = int(params.get("timeout") or ACTION_TIMEOUT_MS)
+        loc = page.locator(selector).first
+        try:
+            loc.wait_for(state="visible", timeout=ms)
+        except Exception:
+            raise _timeout_error(page, "selector", selector, ms)
+        kw = {}
+        if params.get("label") is not None:
+            kw["label"] = str(params.get("label"))
+        elif params.get("value") is not None:
+            kw["value"] = str(params.get("value"))
+        elif params.get("index") is not None:
+            kw["index"] = int(params.get("index"))
+        else:
+            raise ValueError("browser_select 需要 label、value 或 index 之一")
+        try:
+            loc.select_option(**kw)
+        except Exception as e:
+            raise ValueError("选择下拉项失败：%s（可先调用 browser_info 看选项文本）" % str(e)[:160])
+        self._after(page, 500)
+        data, shot = self._snapshot(page)
+        return {"ok": True, "action": "select", "session_id": params.get("session_id"),
+                "page": data, "screenshot_b64": shot}
+
+    def wait(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        text = (params.get("text") or "").strip()
+        timeout = int(params.get("timeout") or 10000)
+        timeout = max(500, min(timeout, 60000))
+        if selector:
+            try:
+                page.wait_for_selector(selector, timeout=timeout, state="visible")
+            except Exception:
+                hint = _hint_text(page, 6)
+                msg = "等待元素超时（selector=%s，%d 毫秒）。" % (selector[:80], timeout)
+                if hint:
+                    msg += "当前页面可交互元素：" + hint
+                msg += "。页面可能加载慢、被验证码/弹层挡住，或该元素不存在；可先 browser_screenshot 看实际情况。"
+                raise ValueError(msg[:800])
+        elif text:
+            try:
+                page.get_by_text(text, exact=False).first.wait_for(state="visible", timeout=timeout)
+            except Exception:
+                raise ValueError("等待文字超时（text=%s，%d 毫秒）：页面上没有出现这段文字。" % (text[:60], timeout))
+        else:
+            try:
+                seconds = float(params.get("seconds") if params.get("seconds") is not None else 1)
+            except Exception:
+                seconds = 1.0
+            page.wait_for_timeout(int(max(0.0, min(seconds, 30.0)) * 1000))
+        self._after(page, 500)
+        data, shot = self._snapshot(page)
+        return {"ok": True, "action": "wait", "session_id": params.get("session_id"),
+                "page": data, "screenshot_b64": shot}
+
+    def info(self, params):
+        s = self._get(params.get("session_id") or "")
+        page = s["page"]
+        selector = (params.get("selector") or "").strip()
+        text = (params.get("text") or "").strip()
+        timeout = int(params.get("timeout") or 3000)
+        timeout = max(300, min(timeout, 20000))
+        if selector or text:
+            loc, kind, val = _locator(page, selector, text)
+            try:
+                loc.wait_for(state="visible", timeout=timeout)
+            except Exception:
+                hint = _hint_text(page, 8)
+                msg = "找不到元素（%s=%s）。" % (kind, val[:80])
+                if hint:
+                    msg += "当前页面可交互元素：" + hint
+                msg += "。请直接使用以上选择器或文字，不要凭记忆猜。"
+                raise ValueError(msg[:800])
+            el = loc
+            box = {}
+            try:
+                box = el.bounding_box() or {}
+            except Exception:
+                pass
+            try:
+                tag = el.evaluate("e => e.tagName.toLowerCase()")
+            except Exception:
+                tag = ""
+            try:
+                content = (el.inner_text(timeout=1500) or "").strip()[:200]
+            except Exception:
+                content = ""
+            element = {"selector": selector, "text": text, "tag": tag,
+                       "visible": bool(box.get("width")), "text_content": content,
+                       "box": {k: round(v, 1) for k, v in box.items() if isinstance(v, (int, float))}}
+            data, _ = self._snapshot(page, with_shot=False)
+            return {"ok": True, "action": "info", "session_id": params.get("session_id"),
+                    "page": data, "element": element}
+        try:
+            els = page.evaluate(ELEMENTS_JS, 24) or []
+        except Exception as e:
+            els = []
+        data, _ = self._snapshot(page, with_shot=False)
+        return {"ok": True, "action": "info", "session_id": params.get("session_id"),
+                "page": data, "elements": els,
+                "hint": "以上是页面当前可交互元素的真实选择器（elements[].selector），点击/输入优先用它们，也可用元素的可见文字作为 text 参数。"}
 
     def press(self, params):
         s = self._get(params.get("session_id") or "")
@@ -478,13 +790,14 @@ class BrowserOps:
             try:
                 fn = getattr(self, action, None)
                 if action not in ("navigate", "screenshot", "click", "type", "press",
-                                  "scroll", "back", "close") or fn is None:
+                                  "scroll", "back", "close", "hover", "drag", "swipe",
+                                  "select", "wait", "info") or fn is None:
                     return {"ok": False, "action": action, "error": "不支持的工具动作: %s" % action}
                 out = fn(params)
                 out["sessions"] = len(self._sessions)
                 return out
             except Exception as e:
-                msg = str(e).strip().replace("\n", " ")[:500] or e.__class__.__name__
+                msg = str(e).strip().replace("\n", " ")[:900] or e.__class__.__name__
                 return {"ok": False, "action": action, "error": msg,
                         "session_id": params.get("session_id"), "sessions": len(self._sessions)}
 
