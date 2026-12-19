@@ -44,6 +44,7 @@ _ACTION = {
     "browser_select": "select",
     "browser_wait": "wait",
     "browser_info": "info",
+    "browser_verify": "verify",
     # 桌面应用
     "desktop_launch": "desktop_launch",
     "desktop_screenshot": "desktop_screenshot",
@@ -168,6 +169,8 @@ TOOLS = [
     _schema("browser_info", "查元素文字/尺寸/坐标，点击前核对目标。",
             {"session_id": {"type": "string"}, "selector": {"type": "string"},
              "text": {"type": "string"}, "timeout": {"type": "number"}}, ["session_id"]),
+    _schema("browser_verify", "自动识别并尝试通过当前页面的人机验证（复选框、滑块等常见形式）。",
+            {"session_id": {"type": "string"}, "selector": {"type": "string"}}, ["session_id"]),
     # ---------------- 桌面应用 ----------------
     _schema("desktop_launch", "在工具机虚拟桌面启动应用并截图。",
             {"app": {"type": "string"}, "wait": {"type": "number"}}, ["app"]),
