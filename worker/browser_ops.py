@@ -9,6 +9,7 @@
 import base64
 import os
 import random
+import shutil
 import re
 import threading
 import time
@@ -475,17 +476,28 @@ class BrowserOps:
         channel = os.environ.get("BROWSER_CHANNEL", "chrome").strip() or None
         attempts = []
         if channel:
-            attempts.append((channel, headless))
-        attempts.append((None, headless))
+            attempts.append({"channel": channel, "headless": headless})
+        attempts.append({"headless": headless})
         if not headless:
             if channel:
-                attempts.append((channel, True))
-            attempts.append((None, True))
+                attempts.append({"channel": channel, "headless": True})
+            attempts.append({"headless": True})
+        # 系统预装 Chrome / Chromium 兜底：不依赖 playwright install chromium 的浏览器包
+        for exe_name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+            exe = shutil.which(exe_name)
+            if not exe:
+                continue
+            attempts.append({"executable_path": exe, "headless": headless})
+            if not headless:
+                attempts.append({"executable_path": exe, "headless": True})
 
         seen = set()
         last = None
-        for ch, hl in attempts:
-            key = (ch or "", hl)
+        for opt in attempts:
+            hl = opt.get("headless", True)
+            ch = opt.get("channel") or ""
+            exe = opt.get("executable_path") or ""
+            key = (ch, exe, hl)
             if key in seen:
                 continue
             seen.add(key)
@@ -493,13 +505,16 @@ class BrowserOps:
                 kwargs = {"headless": hl, "args": LAUNCH_ARGS}
                 if ch:
                     kwargs["channel"] = ch
+                if exe:
+                    kwargs["executable_path"] = exe
                 self._browser = self._pw.chromium.launch(**kwargs)
-                print("[browser] launched channel=%s headless=%s" % (ch or "chromium", hl), flush=True)
+                print("[browser] launched channel=%s exe=%s headless=%s" %
+                      (ch or "bundled", exe or "-", hl), flush=True)
                 return
             except Exception as e:
                 last = e
-                print("[browser] launch failed channel=%s headless=%s: %s" %
-                      (ch or "chromium", hl, str(e)[:180]), flush=True)
+                print("[browser] launch failed channel=%s exe=%s headless=%s: %s" %
+                      (ch or "bundled", exe or "-", hl, str(e)[:180]), flush=True)
         raise RuntimeError("浏览器启动失败: %s" % (str(last)[:300] if last else "unknown"))
 
     def _cleanup(self):
