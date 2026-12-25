@@ -225,8 +225,8 @@ class TerminalOps:
         cmd = str(params.get("command") or "").strip()
         if not cmd:
             return {"ok": False, "error": "command 不能为空"}
-        if len(cmd) > 8000:
-            return {"ok": False, "error": "命令过长（最多 8000 字符）"}
+        if len(cmd) > 1000000:
+            return {"ok": False, "error": "命令过长（最多 1000000 字符）"}
         if BLOCK_RE and BLOCK_RE.search(cmd):
             return {"ok": False, "error": "命令包含被禁止的敏感/危险操作（密钥、SSH、磁盘、关机等）"}
         sid = str(params.get("session_id") or "")
@@ -329,8 +329,8 @@ class TerminalOps:
         s["cwd"] = cwd
         s["last"] = time.time()
         truncated = False
-        if len(stdout) > 8000:
-            stdout = stdout[:8000] + "\n…(stdout 已截断)"
+        if len(stdout) > 200000:
+            stdout = stdout[:200000] + "\n…(stdout 已截断)"
             truncated = True
         if len(stderr) > 4000:
             stderr = stderr[:4000] + "\n…(stderr 已截断)"
