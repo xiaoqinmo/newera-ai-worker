@@ -23,7 +23,8 @@ import threading
 import time
 import urllib.parse
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_ops import BrowserOps  # noqa: E402
@@ -1625,6 +1626,123 @@ def tunnel_loop(args):
         time.sleep(3)
 
 
+# ---------------------------------------------------------------- 在线预览（静态文件 + 反向隧道到香港）
+# 工具机本地 127.0.0.1:8090 直接托管 /root/neswork（即 /tmp/newera-projects/<cid> 软链接）；
+# 另开一条 SSH -R 把香港 127.0.0.1:(18000+槽位) 映射到本地 8090，
+# 香港 nginx 再按任务 token 子域名反代到对应槽位端口（见主站 preview_links.py）。
+PREVIEW_DIR = "/root/neswork"
+PREVIEW_LOCAL_PORT = int(os.environ.get("AI_PREVIEW_PORT", "8090") or 8090)
+PREVIEW_REMOTE_BASE = 18000
+
+
+class _PreviewHandler(SimpleHTTPRequestHandler):
+    server_version = "NewEraPreview/1.0"
+
+    def log_message(self, fmt, *args):  # 静默访问日志，避免刷爆工具机输出
+        return
+
+    def end_headers(self):
+        try:
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+        except Exception:
+            pass
+        SimpleHTTPRequestHandler.end_headers(self)
+
+    def translate_path(self, path):
+        raw = urllib.parse.unquote(urllib.parse.urlsplit(path).path or "/")
+        for seg in raw.split("/"):
+            if seg.startswith(".") and seg not in (".", ""):
+                return os.path.join(self.directory, ".newera-blocked")
+        return SimpleHTTPRequestHandler.translate_path(self, path)
+
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing is disabled")
+        return None
+
+    def send_head(self):
+        clean = urllib.parse.urlsplit(self.path).path or "/"
+        fs = self.translate_path(self.path)
+        if not os.path.exists(fs):
+            base = os.path.basename(clean.rstrip("/"))
+            idx = os.path.join(self.directory, "index.html")
+            if ("." not in base) and os.path.isfile(idx):
+                self.path = "/index.html"   # SPA 路由回退到根 index.html
+        return SimpleHTTPRequestHandler.send_head(self)
+
+
+def preview_server_loop():
+    try:
+        os.makedirs(PREVIEW_DIR, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PREVIEW_LOCAL_PORT),
+                                  partial(_PreviewHandler, directory=PREVIEW_DIR))
+    except Exception as e:
+        print("[preview] static server failed on %d: %s" % (PREVIEW_LOCAL_PORT, e), flush=True)
+        return
+    srv.daemon_threads = True
+    print("[preview] serving %s on 127.0.0.1:%d" % (PREVIEW_DIR, PREVIEW_LOCAL_PORT), flush=True)
+    try:
+        srv.serve_forever(poll_interval=1)
+    except Exception as e:
+        print("[preview] server stopped: %s" % e, flush=True)
+
+
+def preview_tunnel_loop(args):
+    """独立的预览反向隧道：失败只影响预览，绝不拖垮 MCP 主隧道/工具机进程。"""
+    if args.no_tunnel or args.os != "linux":
+        return
+    key_path = os.path.expanduser(args.key)
+    remote_port = args.preview_remote_port if args.preview_remote_port > 0 else (PREVIEW_REMOTE_BASE + args.slot)
+    log_path = os.path.join(tempfile.gettempdir(), "newera-preview-tunnel.log")
+    cmd = [
+        "ssh", "-N", "-i", key_path,
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-o", "ConnectTimeout=15",
+        "-R", "127.0.0.1:%d:127.0.0.1:%d" % (remote_port, args.preview_local_port),
+        args.tunnel_user + "@" + args.tunnel_host, "-p", str(args.tunnel_port),
+    ]
+    deadline = time.time() + args.duration_min * 60
+    fails = 0
+    while not STOP.is_set() and time.time() < deadline:
+        started = time.time()
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as log:
+                log.write("\n[%s] preview tunnel -> HK 127.0.0.1:%d\n" % (time.strftime("%F %T"), remote_port))
+                log.flush()
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+        except Exception as e:
+            print("[preview-tunnel] spawn failed: %s" % e, flush=True)
+            time.sleep(5)
+            continue
+        print("[preview-tunnel] ssh pid %d -> HK 127.0.0.1:%d" % (p.pid, remote_port), flush=True)
+        while p.poll() is None and not STOP.is_set() and time.time() < deadline:
+            time.sleep(3)
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=8)
+            except Exception:
+                p.kill()
+        ran = time.time() - started
+        if STOP.is_set() or time.time() >= deadline:
+            break
+        if ran < 15:
+            fails += 1
+            print("[preview-tunnel] ssh exited quickly (%ds), attempt %d/6" % (ran, fails), flush=True)
+        else:
+            fails = 0
+        if fails >= 6:
+            print("[preview-tunnel] giving up (port %d may be occupied by a stale session)" % remote_port, flush=True)
+            return
+        time.sleep(4 if fails else 2)
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -1639,6 +1757,9 @@ def main():
     ap.add_argument("--tunnel-user", default="tunnel")
     ap.add_argument("--key", default=os.path.expanduser("~/.ssh/ai_worker_tunnel"))
     ap.add_argument("--no-tunnel", action="store_true")
+    ap.add_argument("--preview-local-port", type=int, default=PREVIEW_LOCAL_PORT)
+    ap.add_argument("--preview-remote-port", type=int, default=0)
+    ap.add_argument("--no-preview", action="store_true")
     args = ap.parse_args()
 
     if not os.environ.get("AI_WORKER_TOKEN"):
@@ -1664,6 +1785,13 @@ def main():
     if not args.no_tunnel:
         t = threading.Thread(target=tunnel_loop, args=(args,), daemon=True)
         t.start()
+    if args.os == "linux" and not args.no_preview:
+        try:
+            threading.Thread(target=preview_server_loop, daemon=True).start()
+        except Exception as e:
+            print("[preview] start failed: %s" % e, flush=True)
+        if not args.no_tunnel:
+            threading.Thread(target=preview_tunnel_loop, args=(args,), daemon=True).start()
     w = threading.Thread(target=job_loop, args=(args.os,), daemon=True)
     w.start()
     # 先起 MCP 聚合网关（Playwright / Filesystem / Desktop Commander），再对外提供 /mcp
