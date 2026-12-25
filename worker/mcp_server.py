@@ -26,7 +26,6 @@ _ACTION = {
     "fs_search": "project_search",
     "fs_read_all": "project_read_all",
     "fs_manifest": "project_manifest",
-    "fs_bundle": "project_bundle",
     # 命令执行
     "exec_command": "terminal_exec",
     # 浏览器
@@ -44,7 +43,6 @@ _ACTION = {
     "browser_select": "select",
     "browser_wait": "wait",
     "browser_info": "info",
-    "browser_verify": "verify",
     # 桌面应用
     "desktop_launch": "desktop_launch",
     "desktop_screenshot": "desktop_screenshot",
@@ -115,8 +113,6 @@ TOOLS = [
     _schema("fs_read_all", "一次读取任务目录全部文件（受 max_chars 限制）。",
             {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     _schema("fs_manifest", "返回任务目录文件清单与体量。", {"cid": _CID}, ["cid"]),
-    _schema("fs_bundle", "一次返回任务目录全部文本文件内容（过滤依赖目录/二进制），供主站回写缓存。",
-            {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     # ---------------- 命令执行 ----------------
     _schema("exec_command", "在工具机唯一项目目录 /root/neswork 执行命令并返回退出码、stdout、stderr。",
             {"command": {"type": "string"},
@@ -169,8 +165,6 @@ TOOLS = [
     _schema("browser_info", "查元素文字/尺寸/坐标，点击前核对目标。",
             {"session_id": {"type": "string"}, "selector": {"type": "string"},
              "text": {"type": "string"}, "timeout": {"type": "number"}}, ["session_id"]),
-    _schema("browser_verify", "自动识别并尝试通过当前页面的人机验证（复选框、滑块等常见形式）。",
-            {"session_id": {"type": "string"}, "selector": {"type": "string"}}, ["session_id"]),
     # ---------------- 桌面应用 ----------------
     _schema("desktop_launch", "在工具机虚拟桌面启动应用并截图。",
             {"app": {"type": "string"}, "wait": {"type": "number"}}, ["app"]),
