@@ -611,6 +611,7 @@ class BrowserOps:
         shot = None
         if with_shot:
             try:
+                self._wait_assets(page)
                 png = page.screenshot(full_page=bool(full_page), type="jpeg", quality=SHOT_QUALITY)
                 shot = base64.b64encode(png).decode("ascii")
             except Exception:
@@ -624,6 +625,25 @@ class BrowserOps:
             pass
         try:
             page.wait_for_timeout(wait_ms)
+        except Exception:
+            pass
+
+    def _wait_assets(self, page, timeout_ms=4500):
+        """截图前等网络空闲并确保页面里的图片已加载完，避免远程头像/图片截成空白。"""
+        try:
+            page.wait_for_load_state("networkidle", timeout=min(int(timeout_ms), 5000))
+        except Exception:
+            pass
+        try:
+            page.evaluate(
+                """(ms) => Promise.all(Array.from(document.images).map(img => {
+                    if (img.complete) return Promise.resolve();
+                    return new Promise(res => {
+                        img.addEventListener('load', res, {once: true});
+                        img.addEventListener('error', res, {once: true});
+                        setTimeout(res, ms);
+                    });
+                }))""", int(timeout_ms))
         except Exception:
             pass
 
