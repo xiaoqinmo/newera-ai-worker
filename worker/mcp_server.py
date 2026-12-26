@@ -63,6 +63,9 @@ _ACTION = {
     "task_status": "task_status",
     "unbind_task": "unbind_task",
     "env_info": "env_info",
+    # AI 端口映射（公网暴露工具机端口）
+    "port_forward_start": "port_forward_start",
+    "port_forward_stop": "port_forward_stop",
 }
 
 _OBJ = {"type": "object", "properties": {}, "additionalProperties": True}
@@ -206,6 +209,15 @@ TOOLS = [
     _schema("task_status", "查询任务的 GitHub 同步状态。", {"cid": _CID}, ["cid"]),
     _schema("unbind_task", "解绑任务并删除工具机本地仓库目录（空闲释放时用）。", {"cid": _CID}, ["cid"]),
     _schema("env_info", "返回工具机系统、架构、磁盘与运行时间等环境信息。", {}, []),
+    # ---------------- AI 端口映射 ----------------
+    _schema("port_forward_start", "在工具机上启动到香港的公网反向隧道：TCP 用 ssh -R，UDP 用本地 UDP-TCP 桥接。由主站 port_map 工具调用。",
+            {"id": {"type": "string", "description": "端口映射 id"},
+             "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+             "local_port": {"type": "integer", "description": "工具机本地服务端口"},
+             "hk_internal_port": {"type": "integer", "description": "香港内部隧道端口（28000-28999）"}},
+            ["id", "protocol", "local_port", "hk_internal_port"]),
+    _schema("port_forward_stop", "停止并清理指定端口映射在工具机上的反向隧道与 UDP 桥接进程。",
+            {"id": {"type": "string", "description": "端口映射 id"}}, ["id"]),
 ]
 
 
