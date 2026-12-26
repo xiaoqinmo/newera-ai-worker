@@ -127,7 +127,8 @@ TOOLS = [
     # ---------------- 浏览器 ----------------
     _schema("browser_navigate", "在工具机真实浏览器打开 http/https 网址，返回页面内容与截图。",
             {"url": {"type": "string"}, "session_id": {"type": "string"},
-             "full_page": {"type": "boolean"}, "wait_ms": {"type": "integer"}},
+             "full_page": {"type": "boolean"}, "wait_ms": {"type": "integer"},
+             "mobile": {"type": "boolean", "description": "true=用 390×844 手机视口打开（检查手机端页面用）"}},
             ["url"]),
     _schema("browser_screenshot", "对当前浏览器页面截图。",
             {"session_id": {"type": "string"}, "full_page": {"type": "boolean"}}, ["session_id"]),
