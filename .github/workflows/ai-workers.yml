@@ -36,6 +36,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: 安装中文字体（避免浏览器截图出现方块字）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk fonts-wqy-microhei fonts-wqy-zenhei fontconfig
+          fc-cache -f
+          fc-list :lang=zh | head -3
+
       - name: 安装工具机依赖
         run: |
           pip install --disable-pip-version-check -q -r worker/requirements.txt
