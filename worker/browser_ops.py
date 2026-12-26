@@ -636,8 +636,13 @@ class BrowserOps:
         _reused = False
         if session_id:
             s = self._get(session_id)
-            page = s["page"]
-        else:
+            if want_mobile and not bool(s.get("mobile")):
+                # 明确要求手机视口时，不能拿旧的桌面 session 来用
+                session_id = None
+                s = None
+            else:
+                page = s["page"]
+        if not session_id:
             _same = [(sid, sess) for sid, sess in self._sessions.items()
                      if bool(sess.get("mobile")) == want_mobile]
             if _same:
