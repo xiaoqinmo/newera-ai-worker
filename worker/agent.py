@@ -16,6 +16,9 @@ import queue
 import re
 import shutil
 import signal
+import socket
+import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,6 +43,7 @@ VERSION = "1.4.2"
 STOP = threading.Event()
 JOBS = queue.Queue(maxsize=8)
 SERVICES = {"ops": None}
+PORTMAP_CFG = {}
 STATE = {
     "busy": False, "job": "", "sessions": 0,
     "os": "", "slot": 0, "worker_id": "", "started": time.time(),
@@ -1260,6 +1264,281 @@ class ProjectOps:
                         "error": (str(e) or e.__class__.__name__)[:400]}
 
 
+# ---------------------------------------------------------------- AI 端口映射（port_map）
+UDP_BRIDGE_CODE = r"""#!/usr/bin/env python3
+import signal
+import socket
+import socketserver
+import struct
+import sys
+
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        tcp = self.request
+        tcp.settimeout(3.0)
+        try:
+            hdr = recv_exact(tcp, 2)
+            if not hdr:
+                return
+            ln = struct.unpack("!H", hdr)[0]
+            data = recv_exact(tcp, ln) if ln else b""
+            if data is None:
+                return
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp.settimeout(1.2)
+            udp.sendto(data, ("127.0.0.1", self.server.target_port))
+            while True:
+                try:
+                    reply, _ = udp.recvfrom(65535)
+                except socket.timeout:
+                    break
+                except Exception:
+                    break
+                if reply:
+                    tcp.sendall(struct.pack("!H", len(reply)) + reply)
+            udp.close()
+        except Exception:
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, addr, handler, target_port):
+        self.target_port = target_port
+        super().__init__(addr, handler)
+
+
+def main():
+    if len(sys.argv) < 3:
+        return 2
+    listen_port = int(sys.argv[1])
+    target_port = int(sys.argv[2])
+    srv = Server(("127.0.0.1", listen_port), Handler, target_port)
+    print("[portmap-udp-bridge] TCP 127.0.0.1:%d -> UDP 127.0.0.1:%d" % (listen_port, target_port), flush=True)
+    srv.serve_forever(poll_interval=1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+class PortMapOps:
+    """在工具机上为 AI 的 port_map 工具建立/停止到香港的反向隧道。"""
+
+    def __init__(self):
+        self.dir = "/tmp/newera-portmap"
+        os.makedirs(self.dir, exist_ok=True)
+
+    def _path(self, mid, suffix):
+        return os.path.join(self.dir, "%s.%s" % (mid, suffix))
+
+    def _read_meta(self, mid):
+        try:
+            with open(self._path(mid, "json"), encoding="utf-8") as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    def _write_meta(self, mid, data):
+        with open(self._path(mid, "json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            pid = int(pid or 0)
+            if pid <= 1:
+                return False
+            os.kill(pid, 0)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _kill(pid):
+        try:
+            pid = int(pid or 0)
+            if pid <= 1:
+                return
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except Exception:
+                os.kill(pid, signal.SIGTERM)
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return
+                time.sleep(0.15)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except Exception:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+    def _free_local_port(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+        finally:
+            s.close()
+
+    def _ssh_cmd(self, hk_internal_port, local_port, mid):
+        cfg = PORTMAP_CFG or {}
+        host = str(cfg.get("host") or "")
+        port = int(cfg.get("port") or 0)
+        user = str(cfg.get("user") or "")
+        key = os.path.expanduser(str(cfg.get("key") or "~/.ssh/ai_worker_tunnel"))
+        if not host or not port or not user:
+            return None, "工具机没有隧道配置，无法建立端口映射"
+        if not os.path.exists(key):
+            return None, "工具机缺少隧道私钥：%s" % key
+        cmd = [
+            "ssh", "-N", "-i", key,
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=15",
+            "-R", "127.0.0.1:%d:127.0.0.1:%d" % (int(hk_internal_port), int(local_port)),
+            "%s@%s" % (user, host), "-p", str(port),
+        ]
+        return cmd, ""
+
+    def start(self, params):
+        mid = str(params.get("id") or "").strip()
+        protocol = str(params.get("protocol") or "tcp").strip().lower()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", mid):
+            return {"ok": False, "error": "id 不合法"}
+        if protocol not in ("tcp", "udp"):
+            return {"ok": False, "error": "protocol 只能是 tcp 或 udp"}
+        try:
+            local_port = int(params.get("local_port"))
+            hk_internal_port = int(params.get("hk_internal_port"))
+        except Exception:
+            return {"ok": False, "error": "local_port / hk_internal_port 不合法"}
+        if not (1 <= local_port <= 65535 and 1 <= hk_internal_port <= 65535):
+            return {"ok": False, "error": "端口必须在 1-65535 之间"}
+
+        old = self._read_meta(mid)
+        if old:
+            old_pids = [old.get("ssh_pid"), old.get("bridge_pid")]
+            if any(self._alive(p) for p in old_pids if p):
+                return {"ok": True, "id": mid, "existing": True, "protocol": old.get("protocol") or protocol,
+                        "local_port": old.get("local_port"), "hk_internal_port": old.get("hk_internal_port")}
+
+        log_path = self._path(mid, "log")
+        ssh_stdout = open(log_path, "a", encoding="utf-8")
+
+        bridge_pid = 0
+        ssh_local_port = local_port
+        if protocol == "udp":
+            bridge_script = self._path("udp_bridge", "py")
+            # 固定脚本名，多映射共用同一份桥接程序
+            try:
+                bridge_script = os.path.join(self.dir, "udp_bridge.py")
+                if not os.path.exists(bridge_script):
+                    with open(bridge_script, "w", encoding="utf-8") as f:
+                        f.write(UDP_BRIDGE_CODE)
+            except Exception as e:
+                ssh_stdout.close()
+                return {"ok": False, "error": "写入 UDP 桥接脚本失败：%s" % str(e)[:160]}
+            ssh_local_port = self._free_local_port()
+            try:
+                bridge = subprocess.Popen(
+                    [sys.executable, bridge_script, str(ssh_local_port), str(local_port)],
+                    stdout=ssh_stdout, stderr=ssh_stdout, start_new_session=True)
+                bridge_pid = bridge.pid
+            except Exception as e:
+                ssh_stdout.close()
+                return {"ok": False, "error": "启动 UDP 桥接失败：%s" % str(e)[:160]}
+            time.sleep(1.0)
+            if bridge.poll() is not None:
+                try:
+                    ssh_stdout.flush()
+                    with open(log_path, encoding="utf-8", errors="replace") as f:
+                        tail = f.read()[-400:].strip()
+                except Exception:
+                    tail = ""
+                ssh_stdout.close()
+                return {"ok": False, "error": "UDP 桥接启动失败：%s" % (tail or "进程退出")}
+
+        cmd, err = self._ssh_cmd(hk_internal_port, ssh_local_port, mid)
+        if err:
+            if bridge_pid:
+                self._kill(bridge_pid)
+            ssh_stdout.close()
+            return {"ok": False, "error": err}
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=ssh_stdout, start_new_session=True)
+        except Exception as e:
+            if bridge_pid:
+                self._kill(bridge_pid)
+            ssh_stdout.close()
+            return {"ok": False, "error": "启动 SSH 反向隧道失败：%s" % str(e)[:160]}
+        ssh_stdout.close()
+        time.sleep(1.6)
+        if proc.poll() is not None:
+            if bridge_pid:
+                self._kill(bridge_pid)
+            try:
+                with open(log_path, encoding="utf-8", errors="replace") as f:
+                    tail = f.read()[-400:].strip()
+            except Exception:
+                tail = ""
+            return {"ok": False, "error": "SSH 反向隧道启动失败：%s" % (tail or "进程退出")}
+        meta = {
+            "id": mid, "protocol": protocol, "local_port": local_port,
+            "ssh_local_port": ssh_local_port, "hk_internal_port": hk_internal_port,
+            "ssh_pid": proc.pid, "bridge_pid": bridge_pid,
+            "started_at": time.time(),
+        }
+        try:
+            self._write_meta(mid, meta)
+        except Exception:
+            pass
+        return {"ok": True, **meta}
+
+    def stop(self, params):
+        mid = str(params.get("id") or "").strip()
+        if not mid:
+            return {"ok": False, "error": "缺少 id"}
+        meta = self._read_meta(mid)
+        for k in ("ssh_pid", "bridge_pid"):
+            if meta.get(k):
+                self._kill(meta.get(k))
+        try:
+            os.remove(self._path(mid, "json"))
+        except Exception:
+            pass
+        return {"ok": True, "id": mid, "stopped": True, "protocol": meta.get("protocol") or ""}
+
+    def run(self, action, params):
+        if action == "port_forward_start":
+            return self.start(params or {})
+        if action == "port_forward_stop":
+            return self.stop(params or {})
+        return {"ok": False, "error": "未知端口映射动作: %s" % action}
+
+
 # ---------------------------------------------------------------- job loop
 def job_loop(os_name):
     bops = BrowserOps(max_sessions=8, idle_timeout=14400)
@@ -1268,8 +1547,9 @@ def job_loop(os_name):
     pops = ProjectOps()
     validate_op = ValidateOps()
     sync_op = TaskSync()
+    pmops = PortMapOps()
     SERVICES["ops"] = {"browser": bops, "terminal": tops, "desktop": dops, "project": pops,
-                       "validate": validate_op, "sync": sync_op}
+                       "validate": validate_op, "sync": sync_op, "portmap": pmops}
     STATE["sessions"] = 0
     while not STOP.is_set():
         try:
@@ -1286,6 +1566,8 @@ def job_loop(os_name):
             params = job.get("params") or {}
             if action.startswith("project_"):
                 out = pops.run(action, params)
+            elif action.startswith("port_forward_"):
+                out = pmops.run(action, params)
             elif action == "terminal_exec":
                 out = tops.run(params)
             elif action.startswith("desktop_"):
@@ -1777,6 +2059,10 @@ def main():
         print("ERROR: tunnel key not found:", args.key, flush=True)
         sys.exit(2)
 
+    PORTMAP_CFG.update({
+        "host": args.tunnel_host, "port": args.tunnel_port,
+        "user": args.tunnel_user, "key": args.key,
+    })
     STATE["os"] = args.os
     STATE["slot"] = args.slot
     STATE["worker_id"] = ("linux-%d" if args.os == "linux" else "win-%d") % args.slot
