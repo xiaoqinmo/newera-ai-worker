@@ -1541,7 +1541,7 @@ class PortMapOps:
 
 # ---------------------------------------------------------------- job loop
 def job_loop(os_name):
-    bops = BrowserOps(max_sessions=8, idle_timeout=14400)
+    bops = BrowserOps(max_sessions=2, idle_timeout=300)
     tops = TerminalOps(os_name, max_sessions=16, idle_timeout=14400)
     dops = DesktopOps(os_name)
     pops = ProjectOps()
