@@ -39,26 +39,7 @@ jobs:
       - name: 安装工具机依赖
         run: |
           pip install --disable-pip-version-check -q -r worker/requirements.txt
-          sudo apt-get update
-          sudo apt-get install -y xvfb fluxbox scrot xdotool wmctrl xclip x11-apps mousepad pcmanfm galculator python3-tk imagemagick tesseract-ocr tesseract-ocr-chi-sim
-          # GitHub Ubuntu 运行器已预装 Google Chrome，直接复用；只有缺失时才补装
-          if ! command -v google-chrome >/dev/null 2>&1; then
-            sudo rm -f /usr/share/keyrings/google-chrome.gpg
-            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
-            sudo apt-get update
-            sudo apt-get install -y google-chrome-stable
-          fi
-
-      - name: 启动虚拟显示器
-        run: |
-          touch ~/.Xauthority
-          Xvfb :99 -screen 0 1920x1080x24 > /tmp/xvfb.log 2>&1 &
-          sleep 2
-          DISPLAY=:99 fluxbox > /tmp/fluxbox.log 2>&1 &
-          echo "DISPLAY=:99" >> $GITHUB_ENV
-          echo "XAUTHORITY=$HOME/.Xauthority" >> $GITHUB_ENV
-          echo "BROWSER_HEADLESS=0" >> $GITHUB_ENV
+          # 浏览器统一使用无头模式与运行器预装 Chrome，不再安装整套桌面环境，启动更快、内存更省
 
       - name: 写入隧道密钥
         run: |
