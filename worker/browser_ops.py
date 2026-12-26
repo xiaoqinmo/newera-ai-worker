@@ -593,6 +593,8 @@ class BrowserOps:
             page.wait_for_timeout(200)
         except Exception:
             pass
+        if with_shot:
+            self._wait_assets(page)
         info = {}
         try:
             info = page.evaluate(SNAPSHOT_JS) or {}
@@ -601,17 +603,26 @@ class BrowserOps:
                 info = {"title": page.title(), "url": page.url, "text": "", "links": []}
             except Exception:
                 info = {"title": "", "url": "", "text": "", "links": []}
+        dims = {}
+        try:
+            dims = page.evaluate(
+                """() => ({iw: window.innerWidth || 0,
+                           sw: Math.max(document.documentElement ? document.documentElement.scrollWidth : 0,
+                                        document.body ? document.body.scrollWidth : 0)})""") or {}
+        except Exception:
+            dims = {}
         data = {
             "title": (info.get("title") or "")[:300],
             "url": (info.get("url") or "")[:2000],
             "text": (info.get("text") or "")[:MAX_TEXT],
             "links": (info.get("links") or [])[:MAX_LINKS],
             "full_page": bool(full_page),
+            "inner_width": int(dims.get("iw") or 0),
+            "scroll_width": int(dims.get("sw") or 0),
         }
         shot = None
         if with_shot:
             try:
-                self._wait_assets(page)
                 png = page.screenshot(full_page=bool(full_page), type="jpeg", quality=SHOT_QUALITY)
                 shot = base64.b64encode(png).decode("ascii")
             except Exception:
