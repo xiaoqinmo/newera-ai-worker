@@ -27,6 +27,7 @@ _ACTION = {
     "fs_search": "project_search",
     "fs_read_all": "project_read_all",
     "fs_manifest": "project_manifest",
+    "fs_read_b64": "fs_read_b64",
     # 命令执行
     "exec_command": "terminal_exec",
     # 浏览器
@@ -116,6 +117,9 @@ TOOLS = [
     _schema("fs_search", "在任务目录所有文件里搜索文本，返回 文件:行号:内容。",
             {"cid": _CID, "query": {"type": "string"}, "max_results": {"type": "integer"}},
             ["cid", "query"]),
+    _schema("fs_read_b64", "读取工作区内的图片或二进制文件（截图、生成的图、任意文件），返回 base64 内容，供模型查看。",
+            {"path": {"type": "string", "description": "图片文件路径，绝对路径或在任务目录内的相对路径"},
+             "cid": _CID}, ["path"]),
     _schema("fs_read_all", "一次读取任务目录全部文件（受 max_chars 限制）。",
             {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     _schema("fs_manifest", "返回任务目录文件清单与体量。", {"cid": _CID}, ["cid"]),
