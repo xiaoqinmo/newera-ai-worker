@@ -597,19 +597,66 @@ def vk_of(key):
     return 0
 
 
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("_pad", ctypes.c_byte * 32)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
+
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_UNICODE = 0x0004
+_INPUT_KEYBOARD = 1
+_EXTENDED_VK = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E,
+                0x5B, 0x5C, 0x5D, 0x2C, 0x90, 0x2C}
+
+
+def _send_inputs(inputs):
+    if not inputs:
+        return 0
+    arr = (_INPUT * len(inputs))(*inputs)
+    try:
+        user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int]
+        user32.SendInput.restype = ctypes.c_uint
+    except Exception:
+        pass
+    return int(user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT)) or 0)
+
+
+def _vk_input(vk, keyup=False):
+    scan = int(user32.MapVirtualKeyW(int(vk), 0) or 0)
+    flags = KEYEVENTF_KEYUP if keyup else 0
+    if int(vk) in _EXTENDED_VK:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    return _INPUT(type=_INPUT_KEYBOARD,
+                  u=_INPUTUNION(ki=_KEYBDINPUT(int(vk) & 0xFF, scan & 0xFFFF, flags, 0, 0)))
+
+
 def key_combo(combo):
     parts = [p.strip().lower() for p in str(combo or "").replace(" ", "").split("+") if p.strip()]
     vks = [vk_of(p) for p in parts]
     vks = [v for v in vks if v]
     if not vks:
         return False
+    total = 0
     for vk in vks:
-        user32.keybd_event(vk, 0, 0, 0)
-        time.sleep(0.02)
+        total += _send_inputs([_vk_input(vk, False)])
+        time.sleep(0.025)
     for vk in reversed(vks):
-        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-        time.sleep(0.02)
-    return True
+        total += _send_inputs([_vk_input(vk, True)])
+        time.sleep(0.025)
+    return total > 0
 
 
 def _set_clipboard_text(text):
@@ -640,38 +687,31 @@ def _set_clipboard_text(text):
 
 
 def _send_unicode_text(text):
-    """剪贴板不可用时的兜底：逐字符 SendInput 不现实，用 keybd_event 发送 Unicode 码点。"""
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
-                    ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
-
-    class INPUTUNION(ctypes.Union):
-        _fields_ = [("ki", KEYBDINPUT), ("_pad", ctypes.c_byte * 32)]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [("type", wt.DWORD), ("u", INPUTUNION)]
-
-    arr = (INPUT * (len(text) * 2))()
-    idx = 0
+    """剪贴板不可用时的兜底：用 SendInput 按 Unicode 码点逐字符输入（支持中文）。"""
+    items = []
     for ch in str(text):
-        for flags in (0x0004, 0x0004 | KEYEVENTF_KEYUP):
-            inp = arr[idx]
-            inp.type = 1
-            inp.u.ki = KEYBDINPUT(0, ord(ch), flags, 0, 0)
-            idx += 1
-    user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
-    user32.SendInput.restype = ctypes.c_uint
-    user32.SendInput(idx, arr, ctypes.sizeof(INPUT))
-    return True
+        code = ord(ch)
+        items.append(_INPUT(type=_INPUT_KEYBOARD,
+                            u=_INPUTUNION(ki=_KEYBDINPUT(0, code & 0xFFFF, KEYEVENTF_UNICODE, 0, 0))))
+        items.append(_INPUT(type=_INPUT_KEYBOARD,
+                            u=_INPUTUNION(ki=_KEYBDINPUT(0, code & 0xFFFF,
+                                                         KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0))))
+    sent = 0
+    for i in range(0, len(items), 64):
+        sent += _send_inputs(items[i:i + 64])
+        time.sleep(0.012)
+    return sent > 0
 
 
 def type_text(text, submit=False):
+    pasted = False
     if _set_clipboard_text(text):
-        key_combo("ctrl+v")
-    else:
+        time.sleep(0.06)
+        pasted = key_combo("ctrl+v")
+    if not pasted:
         _send_unicode_text(text)
     if submit:
-        time.sleep(0.08)
+        time.sleep(0.1)
         key_combo("enter")
 
 
