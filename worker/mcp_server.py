@@ -6,6 +6,7 @@
 - 主站再 ssh -L 到本机端口，调用 MCP（主站→香港→工具机）
 - 能力覆盖：文件操作、命令执行、浏览器、桌面应用、页面验收、打包交付
 """
+import copy
 import os
 import platform
 import time
@@ -66,6 +67,8 @@ _ACTION = {
     # AI 端口映射（公网暴露工具机端口）
     "port_forward_start": "port_forward_start",
     "port_forward_stop": "port_forward_stop",
+    # 任务回收（主站释放/空闲回收时调用）
+    "task_cleanup": "task_cleanup",
 }
 
 _OBJ = {"type": "object", "properties": {}, "additionalProperties": True}
@@ -117,12 +120,14 @@ TOOLS = [
             {"cid": _CID, "max_chars": {"type": "integer"}}, ["cid"]),
     _schema("fs_manifest", "返回任务目录文件清单与体量。", {"cid": _CID}, ["cid"]),
     # ---------------- 命令执行 ----------------
-    _schema("exec_command", "在工具机唯一项目目录 /root/neswork 执行命令并返回退出码、stdout、stderr。",
+    _schema("exec_command", "在云电脑唯一项目工作目录执行命令并返回退出码、stdout、stderr。",
             {"command": {"type": "string"},
-             "cwd": {"type": "string", "description": "默认 /root/neswork，不要用 /tmp/newera-projects"},
+             "cwd": {"type": "string", "description": "默认是唯一项目工作目录，不要用 /tmp/newera-projects；可传工作目录的子目录"},
              "timeout": {"type": "integer", "description": "秒，默认 120，最大 900；安装/编译传 900"},
              "background": {"type": "boolean", "description": "启动网站/长期进程传 true，立即返回 pid 和日志路径"},
-             "session_id": {"type": "string"}, "shell": {"type": "string"}},
+             "session_id": {"type": "string"},
+             "shell": {"type": "string", "enum": ["bash", "cmd", "powershell"],
+                       "description": "默认 bash（Linux 为 /bin/bash；Windows 为 Git Bash）；Windows 还可传 cmd 或 powershell"}},
             ["command"]),
     # ---------------- 浏览器 ----------------
     _schema("browser_navigate", "在工具机真实浏览器打开 http/https 网址，返回页面内容与截图。",
@@ -170,7 +175,7 @@ TOOLS = [
             {"session_id": {"type": "string"}, "selector": {"type": "string"},
              "text": {"type": "string"}, "timeout": {"type": "number"}}, ["session_id"]),
     # ---------------- 桌面应用 ----------------
-    _schema("desktop_launch", "在工具机桌面启动应用（内置简称或任意 EXE 完整路径）并只截取该应用窗口。",
+    _schema("desktop_launch", "在云电脑桌面启动应用（内置简称或程序完整路径，Windows 可直接启动任意 EXE）并只截取该应用窗口。",
             {"app": {"type": "string", "description": "应用简称或 EXE 路径"},
              "path": {"type": "string", "description": "任意 EXE 完整路径（可选，优先于 app）"},
              "exe": {"type": "string", "description": "同 path"},
@@ -228,7 +233,63 @@ TOOLS = [
             ["id", "protocol", "local_port", "hk_internal_port"]),
     _schema("port_forward_stop", "停止并清理指定端口映射在工具机上的反向隧道与 UDP 桥接进程。",
             {"id": {"type": "string", "description": "端口映射 id"}}, ["id"]),
+    _schema("task_cleanup", "回收当前任务在工具机上占用的浏览器、桌面应用、后台进程与端口映射（主站释放云电脑或空闲回收时调用）。",
+            {}, []),
 ]
+
+
+def get_tools():
+    """按当前系统返回工具列表；Windows 下把路径、终端与桌面说明改成 Windows 版本。"""
+    if os.name != "nt":
+        return copy.deepcopy(TOOLS)
+    out = copy.deepcopy(TOOLS)
+    win_work = r"C:\workspace\neswork"
+    for t in out:
+        name = t.get("name")
+        props = (t.get("inputSchema") or {}).get("properties") or {}
+        if name == "exec_command":
+            t["description"] = (
+                "在 Windows 云电脑的唯一项目工作目录 C:\\workspace\\neswork 执行命令并返回退出码、stdout、stderr。"
+                "默认使用 Git Bash（bash 语法，也可以写 C:/workspace/neswork）；传 shell=cmd 或 shell=powershell 可执行 Windows 原生命令。")
+            if "cwd" in props:
+                props["cwd"]["description"] = "默认 C:\\workspace\\neswork，可填该目录下的子目录"
+            if "shell" in props:
+                props["shell"]["description"] = "默认 bash=Git Bash；Windows 可改用 cmd 或 powershell；不要使用 apt-get/sudo/systemctl"
+        elif name == "desktop_launch":
+            t["description"] = (
+                "在 Windows 云电脑桌面启动应用：可传内置简称（notepad/paint/calc/explorer/edge/chrome），"
+                "也可传 path 启动任意 .exe（例 C:\\workspace\\neswork\\dist\\app.exe）；只截取该应用窗口，不含桌面。")
+            if "path" in props:
+                props["path"]["description"] = "任意 EXE 的 Windows 完整路径，例如 C:\\workspace\\neswork\\dist\\app.exe"
+            if "cwd" in props:
+                props["cwd"]["description"] = "启动工作目录，默认 C:\\workspace\\neswork"
+        elif name == "desktop_screenshot":
+            t["description"] = "截取当前 Windows 应用窗口（只包含应用窗口，不包含桌面）。"
+        elif name == "desktop_click":
+            t["description"] = "在 Windows 应用窗口内点击，x/y 是窗口内相对截图坐标。"
+        elif name.startswith("desktop_"):
+            t["description"] = (t.get("description") or "") + "（Windows 窗口内相对坐标）"
+        elif name.startswith("fs_"):
+            t["description"] = (t.get("description") or "") + "（Windows 下任务目录为 C:\\workspace\\neswork）"
+        elif name == "env_info":
+            t["description"] = "返回 Windows 云电脑的系统、架构、磁盘与运行时间等环境信息。"
+    # 任何工具/参数里残留的 Linux 路径在 Windows 下一律换成原生目录
+    repl = {"/root/neswork": "C:\\workspace\\neswork",
+            "/root/nesattach": "C:\\workspace\\nesattach",
+            "/root/nesbuild": "C:\\workspace\\nesbuild",
+            "/root/nesshot": "C:\\workspace\\nesshot"}
+    def _fix(obj):
+        if isinstance(obj, dict):
+            return {k: _fix(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_fix(v) for v in obj]
+        if isinstance(obj, str):
+            for a, b in repl.items():
+                obj = obj.replace(a, b)
+            return obj
+        return obj
+    out = _fix(out)
+    return out
 
 
 def _to_action(name, args):
@@ -331,7 +392,7 @@ def handle_rpc(msg, submit):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": get_tools()}}
     if method == "tools/call":
         name = params.get("name") or ""
         args = params.get("arguments") or {}

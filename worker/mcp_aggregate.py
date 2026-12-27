@@ -327,11 +327,11 @@ class NativeMCP:
 
     def list_tools(self):
         import mcp_server
-        return mcp_server.TOOLS
+        return mcp_server.get_tools()
 
     def has(self, name):
         import mcp_server
-        names = {t["name"] for t in mcp_server.TOOLS}
+        names = {t["name"] for t in mcp_server.get_tools()}
         return name in names
 
     def call(self, name, args):

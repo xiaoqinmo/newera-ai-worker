@@ -41,11 +41,12 @@ WIN_WORK_DIR = r"C:\workspace\neswork"
 WIN_ROOT = r"C:\workspace"
 WIN_BASH = ""
 WIN_BIN_DIR = os.path.join(WIN_ROOT, "bin")
+WIN_SSH = ""
 
 
 def setup_windows_env():
-    """Windows 启动准备：DPI 感知、工作目录、Git Bash 的 /root/nes* 映射与 python3 兼容。"""
-    global WIN_BASH
+    """Windows 启动准备：DPI 感知、原生工作目录、Git Bash / ssh / sshpass 探测与 python3 兼容。"""
+    global WIN_BASH, WIN_SSH
     if not IS_WIN:
         return
     try:
@@ -61,7 +62,6 @@ def setup_windows_env():
             os.makedirs(d, exist_ok=True)
         except Exception:
             pass
-    # Git Bash 里 /root 对应 Git 安装目录下的 root，做 junction 映射到 C:\workspace\nes*
     candidates = [
         r"C:\Program Files\Git\bin\bash.exe",
         r"C:\Program Files\Git\usr\bin\bash.exe",
@@ -75,24 +75,32 @@ def setup_windows_env():
         w = shutil.which("bash")
         if w and "system32" not in w.lower():
             WIN_BASH = w
+    git_root = ""
     if WIN_BASH:
         git_root = os.path.dirname(os.path.dirname(WIN_BASH)) if "\\bin\\" in WIN_BASH.lower() else ""
-        msys_dir = os.path.join(git_root, "root") if git_root else ""
-        if msys_dir and os.path.isdir(git_root):
-            try:
-                os.makedirs(msys_dir, exist_ok=True)
-            except Exception:
-                pass
-            for name in ("neswork", "nesbuild", "nesshot", "nesattach"):
-                link = os.path.join(msys_dir, name)
-                target = os.path.join(WIN_ROOT, name)
-                if os.path.exists(link):
-                    continue
-                try:
-                    subprocess.run(["cmd.exe", "/c", "mklink", "/J", link, target],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                except Exception:
-                    pass
+    # 找 ssh 可执行文件：Windows runner 的默认 PATH 不一定带 Git usr/bin
+    for cand in (os.path.join(git_root, "usr", "bin", "ssh.exe") if WIN_BASH else "",
+                 r"C:\Windows\System32\OpenSSH\ssh.exe",
+                 shutil.which("ssh") or ""):
+        if cand and os.path.isfile(cand):
+            WIN_SSH = cand
+            break
+    # 确保 sshpass 可用（工作流通常已预装；缺失时兜底下载到工作 bin）
+    try:
+        sp = os.path.join(WIN_BIN_DIR, "sshpass.exe")
+        if not os.path.exists(sp):
+            import urllib.request, zipfile, io
+            url = "https://github.com/chuccp/win-sshpass/releases/download/v1.0.2/win-sshpass-v1.0.2-amd64.zip"
+            with urllib.request.urlopen(url, timeout=25) as r:
+                raw = r.read()
+            zf = zipfile.ZipFile(io.BytesIO(raw))
+            for name in zf.namelist():
+                if name.lower().endswith("win-sshpass.exe"):
+                    with open(sp, "wb") as f:
+                        f.write(zf.read(name))
+                    break
+    except Exception:
+        pass
     # Git Bash 默认没有 python3 命令：放一个 shell shim，调用 Windows 的 python
     try:
         py3 = os.path.join(WIN_BIN_DIR, "python3")
@@ -119,7 +127,7 @@ def setup_windows_env():
 MCP_WORKDIR = (WIN_WORK_DIR if IS_WIN else
                os.path.abspath(os.path.join(tempfile.gettempdir(), "newera-projects")))
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 STOP = threading.Event()
 JOBS = queue.Queue(maxsize=8)
 SERVICES = {"ops": None}
@@ -237,6 +245,7 @@ class TerminalOps:
             self.root = os.path.abspath(os.path.join(tempfile.gettempdir(), "workspace"))
             os.makedirs(self.root, exist_ok=True)
         self.sessions = {}
+        self.bg_pids = set()
         self.lock = threading.RLock()
         self.bash = ""
         if os_name == "windows":
@@ -263,12 +272,39 @@ class TerminalOps:
             except Exception:
                 pass
 
+    def _kill_pid(self, pid):
+        try:
+            pid = int(pid or 0)
+            if pid <= 1:
+                return
+            if IS_WIN:
+                import win_native
+                win_native.kill_pid(pid)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except Exception:
+                    os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+    def shutdown(self):
+        """回收本任务所有终端会话与后台服务进程。"""
+        with self.lock:
+            pids = list(self.bg_pids)
+            self.bg_pids.clear()
+            sids = list(self.sessions)
+        for pid in pids:
+            self._kill_pid(pid)
+        for sid in sids:
+            self._drop(sid)
+
     def _new(self):
         self._cleanup()
         sid = "t_" + uuid.uuid4().hex[:12]
         d = tempfile.mkdtemp(prefix="s_", dir=self.root)
-        # 唯一项目工作目录是 /root/neswork；终端默认就在项目里，
-        # 不再让模型每次自己 cd，也不把 /tmp/newera-projects 暴露给模型。
+        # 终端默认就在项目工作目录里（Linux /root/neswork，Windows C:\workspace\neswork），
+        # 不把工具机临时目录暴露给模型。
         be_win = self.os_name == "windows"
         work = ((WIN_WORK_DIR if os.path.isdir(WIN_WORK_DIR) else d) if be_win
                 else ("/root/neswork" if os.path.isdir("/root/neswork") else d))
@@ -329,6 +365,10 @@ class TerminalOps:
         env["LC_ALL"] = "C.UTF-8"
         env["TERM"] = "dumb"
         env["NEWERA_AI_TERM"] = "1"
+        # Python/文件工具用 Windows 原生反斜杠路径，Git Bash 命令用正斜杠路径
+        env["NES_WORKDIR"] = WIN_WORK_DIR if IS_WIN else "/root/neswork"
+        env["NES_WORKDIR_SH"] = "C:/workspace/neswork" if IS_WIN else "/root/neswork"
+        env["NES_ROOT"] = WIN_ROOT if IS_WIN else "/root"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         return env
@@ -409,6 +449,10 @@ class TerminalOps:
                 return {"ok": False, "error": "后台启动失败：%s" % str(e)[:300], "session_id": sid}
             s["cwd"] = cwd
             s["last"] = time.time()
+            try:
+                self.bg_pids.add(int(p.pid))
+            except Exception:
+                pass
             time.sleep(1.2)
             rc = p.poll()
             if rc is not None and rc != 0:
@@ -1295,6 +1339,47 @@ class DesktopOps:
                 return {"ok": False, "action": action, "error": str(e)[:400], "sessions": self.count()}
 
 
+
+    def shutdown(self):
+        """回收本任务启动的桌面应用（按窗口和启动进程 PID 结束）。"""
+        if self.os_name != "windows":
+            self.sessions.clear()
+            return
+        try:
+            import win_native
+        except Exception:
+            win_native = None
+        with self.lock:
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+        own = os.getpid()
+        killed = set()
+        for s in sessions:
+            cand = []
+            win = s.get("window") or {}
+            if win.get("pid"):
+                cand.append(int(win["pid"]))
+            if win.get("hwnd") and win_native:
+                try:
+                    info = win_native.window_info(int(win["hwnd"])) or {}
+                    if info.get("pid"):
+                        cand.append(int(info["pid"]))
+                except Exception:
+                    pass
+            if s.get("pid"):
+                cand.append(int(s["pid"]))
+            for pid in cand:
+                if pid <= 1 or pid == own or pid in killed:
+                    continue
+                killed.add(pid)
+                try:
+                    if win_native:
+                        win_native.kill_pid(pid)
+                except Exception:
+                    pass
+
+
+
 # ---------------------------------------------------------------- project files
 PROJECT_SKIP_DIRS = {
     "node_modules", ".git", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".cache",
@@ -1696,6 +1781,19 @@ if __name__ == "__main__":
 """
 
 
+def _ssh_bin():
+    """返回可用的 ssh 可执行文件；Windows 用 Git 自带 OpenSSH，避免 PATH 缺失。"""
+    if IS_WIN:
+        if WIN_SSH and os.path.isfile(WIN_SSH):
+            return WIN_SSH
+        for cand in (r"C:\Program Files\Git\usr\bin\ssh.exe",
+                     r"C:\Windows\System32\OpenSSH\ssh.exe",
+                     shutil.which("ssh") or ""):
+            if cand and os.path.isfile(cand):
+                return cand
+    return "ssh"
+
+
 class PortMapOps:
     """在工具机上为 AI 的 port_map 工具建立/停止到香港的反向隧道。"""
 
@@ -1779,7 +1877,7 @@ class PortMapOps:
         if not os.path.exists(key):
             return None, "工具机缺少隧道私钥：%s" % key
         cmd = [
-            "ssh", "-N", "-i", key,
+            _ssh_bin(), "-N", "-i", key,
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=" + ("NUL" if IS_WIN else "/dev/null"),
             "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
@@ -1902,12 +2000,103 @@ class PortMapOps:
             pass
         return {"ok": True, "id": mid, "stopped": True, "protocol": meta.get("protocol") or ""}
 
+    def stop_all(self):
+        stopped = 0
+        try:
+            names = os.listdir(self.dir)
+        except Exception:
+            names = []
+        ids = sorted({n.rsplit(".", 1)[0] for n in names if n.endswith(".json")})
+        for mid in ids:
+            try:
+                self.stop({"id": mid})
+                stopped += 1
+            except Exception:
+                pass
+        return stopped
+
     def run(self, action, params):
         if action == "port_forward_start":
             return self.start(params or {})
         if action == "port_forward_stop":
             return self.stop(params or {})
         return {"ok": False, "error": "未知端口映射动作: %s" % action}
+
+
+def _kill_workdir_processes():
+    """结束命令行仍指向任务工作目录的残留进程（EXE/服务/脚本）。"""
+    if not IS_WIN:
+        return 0
+    import json as _json
+    own = os.getpid()
+    protected = ("agent.py", "mcp_server", "mcp_aggregate", "sshd", "ssh.exe", "preview_tunnel")
+    markers = (r"c:\workspace\neswork", r"c:\workspace\nesbuild",
+               r"c:\workspace\nesshot", r"c:\workspace\nesattach")
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           capture_output=True, timeout=25)
+        raw = (r.stdout or b"").decode("utf-8", "replace").strip().lstrip("\ufeff")
+        rows = _json.loads(raw) if raw else []
+        if isinstance(rows, dict):
+            rows = [rows]
+    except Exception:
+        rows = []
+    found = []
+    for row in rows:
+        try:
+            pid = int(row.get("ProcessId") or 0)
+            name = str(row.get("Name") or "").lower()
+            cmd = str(row.get("CommandLine") or "").lower()
+            if pid <= 1 or pid == own:
+                continue
+            if not any(m in cmd for m in markers):
+                continue
+            if name in ("sshd.exe", "ssh.exe") or any(x in cmd for x in protected):
+                continue
+            found.append(pid)
+        except Exception:
+            continue
+    killed = 0
+    for pid in found[:40]:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            killed += 1
+        except Exception:
+            pass
+    return killed
+
+
+def _task_cleanup(bops, tops, dops, pmops):
+    """回收一个任务在工具机上的全部易失资源，不删除任务工作目录文件。"""
+    out = {"ok": True, "action": "task_cleanup", "browser": 0, "desktop": 0,
+           "terminal": 0, "portmap": 0, "leftover": 0, "errors": []}
+    try:
+        out["browser"] = int(bops.count())
+        bops.shutdown()
+    except Exception as e:
+        out["errors"].append("browser: " + str(e)[:120])
+    try:
+        out["desktop"] = int(dops.count())
+        dops.shutdown()
+    except Exception as e:
+        out["errors"].append("desktop: " + str(e)[:120])
+    try:
+        out["terminal"] = int(tops.count())
+        tops.shutdown()
+    except Exception as e:
+        out["errors"].append("terminal: " + str(e)[:120])
+    try:
+        out["portmap"] = int(pmops.stop_all())
+    except Exception as e:
+        out["errors"].append("portmap: " + str(e)[:120])
+    try:
+        out["leftover"] = int(_kill_workdir_processes())
+    except Exception as e:
+        out["errors"].append("leftover: " + str(e)[:120])
+    return out
 
 
 # ---------------------------------------------------------------- job loop
@@ -1941,6 +2130,8 @@ def job_loop(os_name):
                 out = pmops.run(action, params)
             elif action == "terminal_exec":
                 out = tops.run(params)
+            elif action == "task_cleanup":
+                out = _task_cleanup(bops, tops, dops, pmops)
             elif action.startswith("desktop_"):
                 out = dops.run(action, params)
             elif action == "validate_preview":
@@ -2030,7 +2221,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/mcp":
             # MCP over HTTP：GET 只用于探测，实际调用走 POST JSON-RPC
             self._send(200, {"ok": True, "mcp": True, "protocol": mcp_server.PROTOCOL,
-                             "tools": len(mcp_server.TOOLS),
+                             "tools": len(mcp_server.get_tools()),
                              "transport": "streamable-http"})
         else:
             self._send(404, {"ok": False, "error": "not found"})
@@ -2228,7 +2419,7 @@ def tunnel_loop(args):
     null = "NUL" if os.name == "nt" else "/dev/null"
     log_path = os.path.join(tempfile.gettempdir(), "newera-ai-tunnel.log")
     cmd = [
-        "ssh", "-N", "-i", key_path,
+        _ssh_bin(), "-N", "-i", key_path,
         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + null,
         "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
@@ -2352,7 +2543,7 @@ def preview_tunnel_loop(args):
     remote_port = args.preview_remote_port if args.preview_remote_port > 0 else (PREVIEW_REMOTE_BASE + args.slot)
     log_path = os.path.join(tempfile.gettempdir(), "newera-preview-tunnel.log")
     cmd = [
-        "ssh", "-N", "-i", key_path,
+        _ssh_bin(), "-N", "-i", key_path,
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=" + ("NUL" if IS_WIN else "/dev/null"),
         "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
