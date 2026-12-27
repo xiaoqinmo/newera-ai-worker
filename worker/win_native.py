@@ -1,0 +1,802 @@
+"""Windows 原生桌面自动化底层。
+
+只依赖 ctypes + Pillow，不依赖 pygetwindow/pyautogui：
+- 进程启动即开启 Per-Monitor V2 DPI 感知，统一物理像素坐标；
+- 用 HWND + DWM 扩展边框拿真实窗口位置，用客户区做坐标换算；
+- 截图优先 PrintWindow（窗口被遮挡也可截到目标窗口，不会截到桌面），失败才置前后抓屏幕区域；
+- 鼠标键盘使用 Win32 API，点击前强制激活并校验前台窗口。
+"""
+import ctypes
+import ctypes.wintypes as wt
+import io
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+LRESULT = ctypes.c_ssize_t
+WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+user32.EnumWindows.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowVisible.restype = wt.BOOL
+user32.IsIconic.argtypes = [wt.HWND]
+user32.IsIconic.restype = wt.BOOL
+user32.IsZoomed.argtypes = [wt.HWND]
+user32.IsZoomed.restype = wt.BOOL
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetWindowRect.restype = wt.BOOL
+user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetClientRect.restype = wt.BOOL
+user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+user32.ClientToScreen.restype = wt.BOOL
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wt.BOOL
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.BringWindowToTop.restype = wt.BOOL
+user32.SetActiveWindow.argtypes = [wt.HWND]
+user32.SetActiveWindow.restype = wt.HWND
+user32.SetFocus.argtypes = [wt.HWND]
+user32.SetFocus.restype = wt.HWND
+user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+user32.AttachThreadInput.restype = wt.BOOL
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.SetWindowPos.restype = wt.BOOL
+user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, ctypes.c_uint]
+user32.PrintWindow.restype = wt.BOOL
+user32.GetWindowDC.argtypes = [wt.HWND]
+user32.GetWindowDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wt.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.GetCursorPos.restype = wt.BOOL
+user32.mouse_event.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+user32.mouse_event.restype = None
+user32.keybd_event.argtypes = [wt.BYTE, wt.BYTE, ctypes.c_uint, ctypes.c_void_p]
+user32.keybd_event.restype = None
+user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+user32.MapVirtualKeyW.restype = ctypes.c_uint
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.OpenClipboard.restype = wt.BOOL
+user32.EmptyClipboard.restype = wt.BOOL
+user32.CloseClipboard.restype = wt.BOOL
+user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+user32.SetClipboardData.restype = ctypes.c_void_p
+user32.GetClipboardData.argtypes = [ctypes.c_uint]
+user32.GetClipboardData.restype = ctypes.c_void_p
+user32.GetDpiForWindow.argtypes = [wt.HWND]
+user32.GetDpiForWindow.restype = ctypes.c_uint
+try:
+    user32.GetDpiForWindow.restype = ctypes.c_uint
+except Exception:
+    pass
+
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteObject.restype = wt.BOOL
+gdi32.DeleteDC.argtypes = [wt.HDC]
+gdi32.DeleteDC.restype = wt.BOOL
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, ctypes.c_uint, ctypes.c_uint,
+                           ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+gdi32.BitBlt.restype = wt.BOOL
+
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HGLOBAL
+kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalUnlock.restype = wt.BOOL
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+kernel32.GetExitCodeProcess.restype = wt.BOOL
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CloseHandle.restype = wt.BOOL
+
+try:
+    dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+except Exception:
+    pass
+
+SW_RESTORE = 9
+SW_SHOW = 5
+HWND_TOPMOST = wt.HWND(-1)
+HWND_NOTOPMOST = wt.HWND(-2)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+GWL_STYLE = -16
+WS_CHILD = 0x40000000
+PW_RENDERFULLCONTENT = 2
+
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+KEYEVENTF_KEYUP = 0x0002
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+SRCCOPY = 0x00CC0020
+
+SKIP_TITLES = ("program manager", "hosted-compute-agent", "hostedcomputeagent",
+               "newera ai worker", "cmd.exe", "命令提示符")
+SKIP_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                "ApplicationFrameWindow", "Windows.UI.Core.CoreWindow")
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+        ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+
+def enable_dpi_awareness():
+    """必须在创建任何窗口/读屏幕坐标前调用。"""
+    try:
+        fn = user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = wt.BOOL
+        if fn(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return True
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore")
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness(2)
+        return True
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+        return True
+    except Exception:
+        return False
+
+
+def _text(hwnd, fn, n):
+    buf = ctypes.create_unicode_buffer(n + 1)
+    fn(hwnd, buf, n + 1)
+    return buf.value or ""
+
+
+def _frame_rect(hwnd):
+    r = wt.RECT()
+    hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                      ctypes.byref(r), ctypes.sizeof(r))
+    if hr != 0:
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)
+
+
+def _pid_of(hwnd):
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _dpi_scale(hwnd):
+    try:
+        dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+        return round(dpi / 96.0, 3) if dpi > 0 else 1.0
+    except Exception:
+        return 1.0
+
+
+def _hwnd_val(h):
+    """ctypes 回调里的 HWND 可能是 c_void_p 对象，也可能是 int；统一转成无符号整数。"""
+    if h is None:
+        return 0
+    v = getattr(h, "value", h)
+    try:
+        return int(v or 0)
+    except Exception:
+        return 0
+
+
+def window_info(hwnd):
+    hv = _hwnd_val(hwnd)
+    if hv <= 0:
+        return None
+    hwnd = wt.HWND(hv)
+    if not user32.IsWindow(hwnd):
+        return None
+    title = _text(hwnd, user32.GetWindowTextW, max(1, user32.GetWindowTextLengthW(hwnd)))
+    cls = _text(hwnd, user32.GetClassNameW, 128)
+    x, y, w, h = _frame_rect(hwnd)
+    cr = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(cr))
+    pt = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return {
+        "id": str(hv), "hwnd": hv, "title": title,
+        "class": cls, "pid": _pid_of(hwnd),
+        "x": x, "y": y, "w": max(0, w), "h": max(0, h),
+        "cx": int(pt.x), "cy": int(pt.y),
+        "cw": max(0, int(cr.right - cr.left)), "ch": max(0, int(cr.bottom - cr.top)),
+        "minimized": bool(user32.IsIconic(hwnd)), "maximized": bool(user32.IsZoomed(hwnd)),
+        "scale": _dpi_scale(hwnd),
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+    }
+
+
+def _skip_window(info):
+    if not info or not info.get("title"):
+        return True
+    low = info["title"].lower()
+    if any(t in low for t in SKIP_TITLES):
+        return True
+    if info.get("class") in SKIP_CLASSES:
+        return True
+    return False
+
+
+def list_windows(include_minimized=True):
+    out = []
+
+    def cb(hwnd, _lp):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            info = window_info(hwnd)
+            if not info or _skip_window(info):
+                return True
+            if info["hwnd"] == int(user32.GetForegroundWindow() or 0) and info["minimized"]:
+                return True
+            if not include_minimized and info["minimized"]:
+                return True
+            if info["w"] < 30 or info["h"] < 30:
+                return True
+            out.append(info)
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def active_window():
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    info = window_info(hwnd)
+    if not info or _skip_window(info) or info["w"] < 20 or info["h"] < 20:
+        return None
+    return info
+
+
+def find_window(title="", hwnd=0):
+    if hwnd:
+        info = window_info(hwnd)
+        if info:
+            return info
+    low = str(title or "").strip().lower()
+    if not low:
+        return None
+    wins = list_windows(include_minimized=True)
+    exact = [w for w in wins if w["title"].lower() == low]
+    part = [w for w in wins if low in w["title"].lower()]
+    picked = exact or part
+    if not picked:
+        return None
+    picked.sort(key=lambda w: (1 if w["minimized"] else 0, -(w["w"] * w["h"])))
+    return picked[0]
+
+
+def is_alive_pid(pid):
+    try:
+        pid = int(pid or 0)
+        if pid <= 0:
+            return False
+        h = kernel32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = wt.DWORD(0)
+        ok = kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        kernel32.CloseHandle(h)
+        return bool(ok and code.value == 259)
+    except Exception:
+        return False
+
+
+def activate_window(hwnd):
+    hv = _hwnd_val(hwnd)
+    if hv <= 0:
+        return False
+    hwnd = wt.HWND(hv)
+    if not user32.IsWindow(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    else:
+        user32.ShowWindow(hwnd, SW_SHOW)
+    # Alt 轻敲解锁 SetForegroundWindow（系统前台锁定时常用）
+    try:
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+    try:
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+    except Exception:
+        pass
+    user32.SetForegroundWindow(hwnd)
+    if int(user32.GetForegroundWindow() or 0) != hv:
+        try:
+            fg = user32.GetForegroundWindow()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            cur_tid = kernel32.GetCurrentThreadId()
+            attached = bool(fg_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetActiveWindow(hwnd)
+            user32.SetFocus(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            pass
+    deadline = time.time() + 1.6
+    while time.time() < deadline:
+        if int(user32.GetForegroundWindow() or 0) == hv:
+            return True
+        time.sleep(0.08)
+    return int(user32.GetForegroundWindow() or 0) == hv
+
+
+def _valid_image(img):
+    try:
+        if img is None or img.width < 20 or img.height < 20:
+            return False
+        gray = img.convert("L")
+        lo, hi = gray.getextrema()
+        if hi <= 4:
+            return False
+        if hi - lo < 3:
+            return False
+        # 允许纯白页面（例如记事本空白），但全黑/全透明判为失败
+        return True
+    except Exception:
+        return False
+
+
+def _print_window_image(hwnd, w, h):
+    """PrintWindow 抓完整窗口内容；窗口被遮挡也能拿到，且不会把桌面截进来。"""
+    from PIL import Image
+    hdc_win = None
+    hdc_mem = None
+    hbmp = None
+    old = None
+    try:
+        hdc_win = user32.GetWindowDC(hwnd)
+        if not hdc_win:
+            return None
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_win, int(w), int(h))
+        if not hdc_mem or not hbmp:
+            return None
+        old = gdi32.SelectObject(hdc_mem, hbmp)
+        ok = bool(user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT))
+        if not ok:
+            ok = bool(user32.PrintWindow(hwnd, hdc_mem, 0))
+        if not ok:
+            return None
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = int(w)
+        bmi.bmiHeader.biHeight = -int(h)  # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        size = int(w) * int(h) * 4
+        buf = ctypes.create_string_buffer(size)
+        lines = gdi32.GetDIBits(hdc_mem, hbmp, 0, int(h), buf, ctypes.byref(bmi), 0)
+        if not lines:
+            return None
+        img = Image.frombuffer("RGBA", (int(w), int(h)), buf, "raw", "BGRA", 0, 1).convert("RGB")
+        return img if _valid_image(img) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            if old and hdc_mem:
+                gdi32.SelectObject(hdc_mem, old)
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            if hdc_win:
+                user32.ReleaseDC(hwnd, hdc_win)
+        except Exception:
+            pass
+
+
+def _screen_grab(info):
+    from PIL import ImageGrab
+    x, y, w, h = int(info["x"]), int(info["y"]), int(info["w"]), int(info["h"])
+    if w < 20 or h < 20:
+        return None
+    try:
+        img = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
+        return img.convert("RGB") if img is not None and _valid_image(img) else None
+    except Exception:
+        return None
+
+
+def capture_window(hwnd, allow_screen_fallback=True):
+    """只截目标窗口，返回 (PIL.Image, meta)；绝不把桌面误当成窗口截图。"""
+    info = window_info(hwnd)
+    if not info:
+        return None
+    if info["minimized"]:
+        activate_window(hwnd)
+        time.sleep(0.35)
+        info = window_info(hwnd) or info
+    if info["w"] < 20 or info["h"] < 20:
+        return None
+    img = _print_window_image(wt.HWND(info["hwnd"]), info["w"], info["h"])
+    method = "printwindow"
+    if img is None and allow_screen_fallback:
+        # PrintWindow 对少数硬件加速应用会返回黑屏：置前并确认前台后只抓窗口矩形
+        activate_window(hwnd)
+        time.sleep(0.3)
+        info2 = window_info(hwnd) or info
+        if int(user32.GetForegroundWindow() or 0) == int(info2["hwnd"]):
+            img = _screen_grab(info2)
+            if img is not None:
+                method = "screen-crop"
+                info = info2
+    if img is None:
+        return None
+    # 保证图片尺寸和窗口框严格一致，后续点击按同一套坐标系换算
+    if img.size != (int(info["w"]), int(info["h"])):
+        try:
+            img = img.resize((int(info["w"]), int(info["h"])))
+        except Exception:
+            pass
+    info = dict(info)
+    info["capture"] = method
+    info["shot_size"] = [img.width, img.height]
+    return img, info
+
+
+def capture_full_screen():
+    from PIL import ImageGrab
+    img = ImageGrab.grab(all_screens=True)
+    return img.convert("RGB")
+
+
+def encode_png(img):
+    import base64
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii"), [img.width, img.height]
+
+
+def _mouse_flags(button):
+    if str(button or "left").lower() == "right":
+        return MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+    return MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+
+def click(x, y, button="left", clicks=1, interval=0.12):
+    down, up = _mouse_flags(button)
+    user32.SetCursorPos(int(round(x)), int(round(y)))
+    time.sleep(0.06)
+    for i in range(max(1, int(clicks))):
+        user32.mouse_event(down, 0, 0, 0, None)
+        time.sleep(0.04)
+        user32.mouse_event(up, 0, 0, 0, None)
+        if i + 1 < int(clicks):
+            time.sleep(interval)
+
+
+def drag(x1, y1, x2, y2, duration=0.45):
+    user32.SetCursorPos(int(round(x1)), int(round(y1)))
+    time.sleep(0.08)
+    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None)
+    steps = max(8, int(float(duration or 0.45) * 60))
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+        time.sleep(max(0.004, float(duration or 0.45) / steps))
+    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, None)
+
+
+def scroll(x, y, clicks):
+    if x is not None and y is not None:
+        user32.SetCursorPos(int(round(x)), int(round(y)))
+        time.sleep(0.05)
+    # Windows WHEEL_DELTA=120；clicks 正数向上
+    delta = int(int(clicks) * 120)
+    u = ctypes.c_uint(delta & 0xFFFFFFFF)
+    user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, u.value, None)
+
+
+KEY_MAP = {
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "meta": 0x5B,
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+    "insert": 0x2D, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "capslock": 0x14, "printscreen": 0x2C, "pause": 0x13, "apps": 0x5D,
+    "plus": 0xBB, "minus": 0xBD, "comma": 0xBC, "period": 0xBE,
+    "slash": 0xBF, "backslash": 0xDC, "semicolon": 0xBA, "quote": 0xDE,
+    "bracketleft": 0xDB, "bracketright": 0xDD, "grave": 0xC0,
+}
+for _i in range(1, 25):
+    KEY_MAP["f%d" % _i] = 0x6F + _i
+
+
+def vk_of(key):
+    k = str(key or "").strip().lower()
+    if not k:
+        return 0
+    if k in KEY_MAP:
+        return KEY_MAP[k]
+    if len(k) == 1:
+        ch = k.upper()
+        if "A" <= ch <= "Z" or "0" <= ch <= "9":
+            return ord(ch)
+        extra = {"+": 0xBB, "-": 0xBD, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+                 "\\": 0xDC, ";": 0xBA, "'": 0xDE, "[": 0xDB, "]": 0xDD, "`": 0xC0}
+        return extra.get(k, 0)
+    return 0
+
+
+def key_combo(combo):
+    parts = [p.strip().lower() for p in str(combo or "").replace(" ", "").split("+") if p.strip()]
+    vks = [vk_of(p) for p in parts]
+    vks = [v for v in vks if v]
+    if not vks:
+        return False
+    for vk in vks:
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.02)
+    for vk in reversed(vks):
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.02)
+    return True
+
+
+def _set_clipboard_text(text):
+    data = (str(text) + "\0").encode("utf-16-le")
+    for _ in range(6):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    try:
+        user32.EmptyClipboard()
+        h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not h:
+            return False
+        ptr = kernel32.GlobalLock(h)
+        if not ptr:
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(h)
+        if not user32.SetClipboardData(CF_UNICODETEXT, h):
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def _send_unicode_text(text):
+    """剪贴板不可用时的兜底：逐字符 SendInput 不现实，用 keybd_event 发送 Unicode 码点。"""
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+                    ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    class INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("_pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wt.DWORD), ("u", INPUTUNION)]
+
+    arr = (INPUT * (len(text) * 2))()
+    idx = 0
+    for ch in str(text):
+        for flags in (0x0004, 0x0004 | KEYEVENTF_KEYUP):
+            inp = arr[idx]
+            inp.type = 1
+            inp.u.ki = KEYBDINPUT(0, ord(ch), flags, 0, 0)
+            idx += 1
+    user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(INPUT), ctypes.c_int]
+    user32.SendInput.restype = ctypes.c_uint
+    user32.SendInput(idx, arr, ctypes.sizeof(INPUT))
+    return True
+
+
+def type_text(text, submit=False):
+    if _set_clipboard_text(text):
+        key_combo("ctrl+v")
+    else:
+        _send_unicode_text(text)
+    if submit:
+        time.sleep(0.08)
+        key_combo("enter")
+
+
+def _which_exe(name):
+    if not name:
+        return ""
+    raw = os.path.expandvars(os.path.expanduser(str(name).strip().strip('"')))
+    if os.path.isfile(raw):
+        return os.path.abspath(raw)
+    found = shutil.which(raw)
+    if found and os.path.isfile(found):
+        return os.path.abspath(found)
+    base = raw if raw.lower().endswith(".exe") else raw + ".exe"
+    roots = [
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("SystemRoot", r"C:\Windows"),
+    ]
+    candidates = [
+        r"Google\Chrome\Application\chrome.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"Windows\System32\notepad.exe",
+        r"Windows\System32\mspaint.exe",
+        r"Windows\System32\calc.exe",
+        r"Windows\explorer.exe",
+        r"Windows\System32\cmd.exe",
+        r"Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        r"Windows\System32\WindowsPowerShell\v1.0\pwsh.exe",
+        r"Windows\System32\charmap.exe",
+    ]
+    lower = base.lower()
+    for r in roots:
+        if not r:
+            continue
+        direct = os.path.join(r, "System32", lower) if os.path.basename(r).lower() == "windows" else ""
+        if direct and os.path.isfile(direct):
+            return os.path.abspath(direct)
+        for rel in candidates:
+            if os.path.basename(rel).lower() == lower:
+                p = os.path.join(r, rel)
+                if os.path.isfile(p):
+                    return os.path.abspath(p)
+    # 开始菜单快捷方式：按名称找 .lnk
+    start_dirs = [
+        os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+        os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
+    ]
+    for sd in start_dirs:
+        if not sd or not os.path.isdir(sd):
+            continue
+        for root, _dirs, files in os.walk(sd):
+            for fn in files:
+                low = fn.lower()
+                if low == lower + ".lnk" or low == lower or (raw.lower() in low and low.endswith(".lnk")):
+                    return os.path.join(root, fn)
+    return ""
+
+
+alias_map = {
+    "calculator": "calc.exe", "calc": "calc.exe",
+    "notepad": "notepad.exe", "text": "notepad.exe",
+    "files": "explorer.exe", "explorer": "explorer.exe",
+    "paint": "mspaint.exe", "writer": "wordpad.exe",
+    "chrome": "chrome.exe", "edge": "msedge.exe",
+    "cmd": "cmd.exe", "powershell": "powershell.exe", "terminal": "cmd.exe",
+}
+
+
+def launch_process(params):
+    """启动任意 EXE / 快捷方式 / PATH 命令；返回 (proc, exe, args, error)。"""
+    app = str(params.get("app") or "").strip()
+    raw = str(params.get("path") or params.get("exe") or app).strip().strip('"')
+    if not raw:
+        return None, "", [], "缺少 app 或 path"
+    low = raw.lower()
+    # 映射内置简称
+    if low in alias_map:
+        raw = alias_map[low]
+    exe = _which_exe(raw)
+    if not exe and low in ("writer", "wordpad", "write"):
+        exe = _which_exe("notepad.exe")
+    if not exe:
+        # 上传的绿色软件可能就在附件目录
+        for base in (r"C:\workspace\nesattach", r"C:\workspace\neswork"):
+            cand = os.path.join(base, raw)
+            if os.path.isfile(cand):
+                exe = os.path.abspath(cand)
+                break
+    if not exe:
+        return None, raw, [], "找不到可执行文件：%s（请传完整路径，例如 C:\\Program Files\\App\\app.exe）" % raw
+    args = params.get("args")
+    if isinstance(args, str):
+        try:
+            arg_list = shlex.split(args, posix=False)
+        except Exception:
+            arg_list = [args]
+        arg_list = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ("'", '"') else a
+                    for a in arg_list]
+    elif isinstance(args, (list, tuple)):
+        arg_list = [str(a) for a in args]
+    else:
+        arg_list = []
+    cwd = str(params.get("cwd") or "").strip()
+    if not cwd or not os.path.isdir(cwd):
+        cwd = r"C:\workspace\neswork" if os.path.isdir(r"C:\workspace\neswork") else tempfile.gettempdir()
+    ext = os.path.splitext(exe)[1].lower()
+    try:
+        if ext in (".bat", ".cmd"):
+            cmdline = '"%s" %s' % (exe, " ".join(subprocess.list2cmdline([a]) for a in arg_list))
+            p = subprocess.Popen(cmdline, cwd=cwd, shell=True)
+        elif ext == ".lnk":
+            p = subprocess.Popen(["cmd.exe", "/c", "start", "", exe] + arg_list, cwd=cwd)
+        else:
+            p = subprocess.Popen([exe] + arg_list, cwd=cwd,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return p, exe, arg_list, ""
+    except Exception as e:
+        return None, exe, arg_list, "应用启动失败：%s" % str(e)[:240]
+
+
+def kill_pid(pid):
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        pass
