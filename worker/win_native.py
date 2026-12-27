@@ -461,6 +461,53 @@ def _print_window_image(hwnd, w, h):
             pass
 
 
+_LAST_SHOT = {}
+
+
+def _screen_size():
+    try:
+        return int(user32.GetSystemMetrics(0) or 0), int(user32.GetSystemMetrics(1) or 0)
+    except Exception:
+        return 0, 0
+
+
+def _ensure_on_screen(hwnd):
+    """把窗口摆进屏幕可见区域，避免截图框超出屏幕带进桌面区域。"""
+    info = window_info(hwnd)
+    if not info:
+        return None
+    sw, sh = _screen_size()
+    if sw < 100 or sh < 100:
+        return info
+    if info["minimized"]:
+        activate_window(hwnd)
+        time.sleep(0.15)
+        info = window_info(hwnd) or info
+    max_w, max_h = int(sw * 0.96), int(sh * 0.94)
+    w = min(max(240, info["w"]), max_w)
+    h = min(max(160, info["h"]), max_h)
+    x = min(max(0, info["x"]), max(0, sw - w))
+    y = min(max(0, info["y"]), max(0, sh - h))
+    if (x, y, w, h) != (info["x"], info["y"], info["w"], info["h"]):
+        user32.SetWindowPos(hwnd, None, x, y, w, h,
+                            SWP_NOZORDER | SWP_NOACTIVATE)
+        time.sleep(0.12)
+        info = window_info(hwnd) or info
+    return info
+
+
+def _same_as_last(hwnd, img):
+    """检测 PrintWindow 是否返回上一帧缓存（某些应用不刷新）。"""
+    try:
+        import hashlib
+        h = hashlib.md5(img.convert("RGB").tobytes()).hexdigest()
+    except Exception:
+        return False
+    prev = _LAST_SHOT.get(int(_hwnd_val(hwnd)) or 0)
+    _LAST_SHOT[int(_hwnd_val(hwnd)) or 0] = h
+    return bool(prev and prev == h)
+
+
 def _screen_grab(info):
     from PIL import ImageGrab
     x, y, w, h = int(info["x"]), int(info["y"]), int(info["w"]), int(info["h"])
@@ -474,11 +521,11 @@ def _screen_grab(info):
 
 
 def capture_window(hwnd, allow_screen_fallback=True):
-    """只截目标窗口，返回 (PIL.Image, meta)；绝不把桌面误当成窗口截图。
+    """只截目标窗口本身，绝不把桌面带进截图。
 
-    优先把窗口切到前台后按窗口矩形抓真实屏幕像素：PrintWindow 在 Win11 记事本等
-    应用上会返回旧缓存（文字/选区不刷新），屏幕裁剪既保证内容实时，也只包含目标窗口。
-    前台校验失败时才退回 PrintWindow，且永远不会退化成整屏截图。
+    先用 PrintWindow(PW_RENDERFULLCONTENT) 让窗口自己绘制到内存位图，桌面不会被包含；
+    某些应用返回旧缓存或全黑时，才把窗口摆正到屏幕内、置前，再按窗口矩形裁剪真实屏幕像素。
+    两条路径都只取该窗口的区域，任何时候都不会退化成整屏截图。
     """
     info = window_info(hwnd)
     if not info:
@@ -487,27 +534,28 @@ def capture_window(hwnd, allow_screen_fallback=True):
         activate_window(hwnd)
         time.sleep(0.2)
         info = window_info(hwnd) or info
+    info = _ensure_on_screen(wt.HWND(info["hwnd"])) or info
     if info["w"] < 20 or info["h"] < 20:
         return None
-    img = None
+
+    img = _print_window_image(wt.HWND(info["hwnd"]), info["w"], info["h"])
     method = "printwindow"
-    if allow_screen_fallback:
-        if int(user32.GetForegroundWindow() or 0) != int(info["hwnd"]):
-            activate_window(hwnd)
-            time.sleep(0.12)
-        info2 = window_info(hwnd) or info
-        if (not info2.get("minimized")
-                and int(user32.GetForegroundWindow() or 0) == int(info2["hwnd"])):
-            img = _screen_grab(info2)
-            if img is not None:
+    stale = bool(img is not None and _same_as_last(info["hwnd"], img))
+    if img is None or stale:
+        # 回退：窗口已经摆进屏幕内，前台裁剪也只会包含这个窗口
+        if allow_screen_fallback:
+            if int(user32.GetForegroundWindow() or 0) != int(info["hwnd"]):
+                activate_window(wt.HWND(info["hwnd"]))
+                time.sleep(0.15)
+                info = window_info(info["hwnd"]) or info
+                info = _ensure_on_screen(wt.HWND(info["hwnd"])) or info
+            grabbed = _screen_grab(info)
+            if grabbed is not None:
+                img = grabbed
                 method = "screen-crop"
-                info = info2
-    if img is None:
-        img = _print_window_image(wt.HWND(info["hwnd"]), info["w"], info["h"])
-        method = "printwindow"
+                _LAST_SHOT[int(info["hwnd"]) or 0] = ""
     if img is None:
         return None
-    # 保证图片尺寸和窗口框严格一致，后续点击按同一套坐标系换算
     if img.size != (int(info["w"]), int(info["h"])):
         try:
             img = img.resize((int(info["w"]), int(info["h"])))

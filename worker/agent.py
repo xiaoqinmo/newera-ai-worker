@@ -54,6 +54,15 @@ def setup_windows_env():
         enable_dpi_awareness()
     except Exception:
         pass
+    # 中文包兜底：workflow 已装过一次，这里再检查一遍，缺字体就本地安装
+    try:
+        _font = r"C:\Windows\Fonts\NotoSansSC-Regular.otf"
+        _ps1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "install_zh.ps1")
+        if not os.path.exists(_font) and os.path.exists(_ps1):
+            subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-NoProfile", "-File", _ps1],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+    except Exception:
+        pass
     for d in (WIN_ROOT, os.path.join(WIN_ROOT, "neswork"), os.path.join(WIN_ROOT, "nesbuild"),
               os.path.join(WIN_ROOT, "nesshot"), os.path.join(WIN_ROOT, "nesattach"),
               os.path.join(WIN_ROOT, "nesattach", "github"), os.path.join(WIN_ROOT, "projects"),
@@ -951,6 +960,7 @@ class DesktopOps:
         if meta.get("hwnd") == info.get("hwnd"):
             size = meta.get("shot_size") or [shot_w, shot_h]
             shot_w, shot_h = max(1, size[0]), max(1, size[1])
+        info = self._wn._ensure_on_screen(info.get("hwnd")) or info
         sx = float(info.get("x", 0)) + float(x) * float(info.get("w", shot_w) or shot_w) / shot_w
         sy = float(info.get("y", 0)) + float(y) * float(info.get("h", shot_h) or shot_h) / shot_h
         return sx, sy, info
@@ -1022,7 +1032,7 @@ class DesktopOps:
                         "pid": proc.pid, "exe": exe, "args": arg_list, "sessions": self.count()}
             self._wn.activate_window(found["hwnd"])
             time.sleep(0.4)
-            win = self._wn.window_info(found["hwnd"]) or found
+            win = self._wn._ensure_on_screen(found["hwnd"]) or self._wn.window_info(found["hwnd"]) or found
             sid = "d_" + uuid.uuid4().hex[:12]
             with self.lock:
                 self.sessions[sid] = {"created": time.time(), "app": app_key or exe,

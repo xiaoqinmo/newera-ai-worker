@@ -111,6 +111,15 @@ jobs:
           fi
           # 直接用 windows-latest 预装的 Python、Chrome/Edge、.NET csc 与 Go，不装浏览器包和桌面环境，启动更快
 
+      - name: 安装中文语言包与字体
+        shell: powershell
+        run: |
+          # 仓库自带 assets/fonts 中文包：装进系统字体并把区域设为 zh-CN，
+          # 保证 WinForms/GDI 程序与截图里的中文不会显示成方块。
+          powershell -ExecutionPolicy Bypass -NoProfile -File worker/install_zh.ps1
+          $f = 'C:\Windows\Fonts\NotoSansSC-Regular.otf'
+          if (Test-Path $f) { Write-Host "font ready: $f" } else { Write-Host "font missing, continue" }
+
       - name: 写入隧道密钥
         shell: bash
         env:
