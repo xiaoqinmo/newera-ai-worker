@@ -358,16 +358,13 @@ def activate_window(hwnd):
     hwnd = wt.HWND(hv)
     if not user32.IsWindow(hwnd):
         return False
+    # 已经在前台且未最小化时不要重复激活：多余的前台操作可能打断输入焦点
+    if int(user32.GetForegroundWindow() or 0) == hv and not user32.IsIconic(hwnd):
+        return True
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
     else:
         user32.ShowWindow(hwnd, SW_SHOW)
-    # Alt 轻敲解锁 SetForegroundWindow（系统前台锁定时常用）
-    try:
-        user32.keybd_event(0x12, 0, 0, 0)
-        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
-    except Exception:
-        pass
     try:
         user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
