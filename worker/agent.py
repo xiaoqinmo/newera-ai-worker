@@ -786,10 +786,41 @@ class DesktopOps:
         img.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("ascii"), img.size
 
+    def _norm_sid(self, sid):
+        """把模型可能传进来的 session_id 规整成字符串，并过滤掉不属于桌面会话的值。"""
+        if isinstance(sid, dict):
+            sid = sid.get("session_id") or sid.get("sid") or sid.get("id") or ""
+        elif isinstance(sid, (list, tuple)):
+            sid = sid[0] if sid else ""
+        sid = str(sid or "").strip()
+        if not sid or not sid.startswith("d_"):
+            return ""
+        return sid if sid in self.sessions else ""
+
+    def _latest_sid(self):
+        with self.lock:
+            if not self.sessions:
+                return ""
+            return max(self.sessions,
+                       key=lambda k: (self.sessions[k].get("last")
+                                      or self.sessions[k].get("created") or 0))
+
     def _get_window(self, sid):
+        sid = self._norm_sid(sid)
         with self.lock:
             s = self.sessions.get(sid or "")
             win = (s or {}).get("window")
+            if s is not None:
+                s["last"] = time.time()
+            elif self.sessions:
+                # 模型常传错 session_id（例如把终端会话号拿来点窗口）：
+                # 这里回退到最近打开的桌面会话，避免整轮卡在“没有可点击的窗口”。
+                latest = max(self.sessions,
+                             key=lambda k: (self.sessions[k].get("last")
+                                            or self.sessions[k].get("created") or 0))
+                s = self.sessions[latest]
+                sid = latest
+                win = (s or {}).get("window")
         if self.os_name == "windows" and win and win.get("hwnd") and self._wn:
             info = self._wn.window_info(win["hwnd"])
             if info:
@@ -1332,6 +1363,14 @@ class DesktopOps:
         return self._result("desktop_focus", sid, self._shot(win), {"title": title}, win=win)
 
     def run(self, action, params):
+        params = dict(params or {})
+        _sid = params.get("session_id")
+        if isinstance(_sid, (dict, list, tuple)):
+            # 模型偶尔把对象/数组塞进 session_id，先规整成桌面会话号
+            params["session_id"] = self._norm_sid(_sid)
+        elif isinstance(_sid, str) and _sid and not _sid.startswith("d_"):
+            # 其它前缀（终端/浏览器会话）不是桌面会话，交给下面按最近窗口回退
+            params["session_id"] = ""
         with self.lock:
             try:
                 fn = {
