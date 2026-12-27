@@ -2138,6 +2138,8 @@ def job_loop(os_name):
                 out = pops.run(action, params)
             elif action.startswith("port_forward_"):
                 out = pmops.run(action, params)
+            elif action == "fs_read_b64":
+                out = read_file_b64(params)
             elif action == "terminal_exec":
                 out = tops.run(params)
             elif action == "task_cleanup":
@@ -2169,6 +2171,51 @@ def job_loop(os_name):
         STATE["busy"] = False
         STATE["job"] = ""
         STATE["done"] += 1
+
+
+# ---------------------------------------------------------------- 图片/二进制读取
+IMG_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}
+
+
+def read_file_b64(params):
+    """读取工作区内的图片/二进制文件，返回 base64，供主站转成视觉输入。"""
+    raw = str(params.get("path") or "").strip()
+    if not raw:
+        return {"ok": False, "error": "需要 path（图片文件的完整路径）"}
+    root = WIN_ROOT if IS_WIN else "/root"
+    cand = raw
+    if not os.path.isabs(cand):
+        base = WIN_WORK_DIR if IS_WIN else "/root/neswork"
+        cand = os.path.join(base, cand)
+    cand = os.path.abspath(cand)
+    root_abs = os.path.abspath(root)
+    if not (cand == root_abs or cand.startswith(root_abs + os.sep)):
+        return {"ok": False, "error": "只能读取 %s 内的文件：%s" % (root, raw)}
+    if not os.path.isfile(cand):
+        dirs = ([os.path.join(root, x) for x in ("neswork", "nesbuild", "nesshot", "nesattach")]
+                if IS_WIN else ["/root/neswork", "/root/nesbuild", "/root/nesshot", "/root/nesattach"])
+        alt = [os.path.join(d, os.path.basename(cand)) for d in dirs
+               if os.path.isfile(os.path.join(d, os.path.basename(cand)))]
+        if not alt:
+            return {"ok": False, "error": "文件不存在：%s" % raw}
+        cand = alt[0]
+    try:
+        size = os.path.getsize(cand)
+    except Exception as e:
+        return {"ok": False, "error": "读取大小失败：%s" % e}
+    limit = 12 * 1024 * 1024
+    if size > limit:
+        return {"ok": False, "size": size,
+                "error": "文件过大（%.1f MB），上限 12 MB" % (size / 1048576.0)}
+    try:
+        data = open(cand, "rb").read()
+    except Exception as e:
+        return {"ok": False, "error": "读取失败：%s" % e}
+    ext = os.path.splitext(cand)[1].lower()
+    mime = IMG_MIME.get(ext) or (params.get("mime") or "application/octet-stream")
+    return {"ok": True, "action": "fs_read_b64", "path": cand, "size": size, "mime": mime,
+            "base64": base64.b64encode(data).decode("ascii")}
 
 
 def submit_job(action, params, timeout=180):
