@@ -27,6 +27,15 @@ import time
 import urllib.parse
 import uuid
 from functools import partial
+try:
+    import pty as _pty_mod
+    import fcntl as _fcntl_mod
+    import termios as _termios_mod
+except Exception:  # Windows
+    _pty_mod = None
+    _fcntl_mod = None
+    _termios_mod = None
+
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -136,7 +145,7 @@ def setup_windows_env():
 MCP_WORKDIR = (WIN_WORK_DIR if IS_WIN else
                os.path.abspath(os.path.join(tempfile.gettempdir(), "newera-projects")))
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 STOP = threading.Event()
 JOBS = queue.Queue(maxsize=8)
 SERVICES = {"ops": None}
@@ -2318,6 +2327,412 @@ def _task_cleanup(bops, tops, dops, pmops):
     return out
 
 
+# ---------------------------------------------------------------- 交互式终端 PTY
+PTY_MGR = None
+PTY_MAX_BUF = 512 * 1024
+PTY_CHUNK = 128 * 1024
+
+
+class PtySession:
+    """一个真正跑在工具机上的伪终端会话（Linux pty / Windows ConPTY）。"""
+
+    def __init__(self, sid, cwd, cols, rows, os_name):
+        self.id = sid
+        self.os_name = os_name
+        self.cols = cols
+        self.rows = rows
+        self.cwd = cwd or (WIN_WORK_DIR if os_name == "windows" else "/root/neswork")
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.start = 0          # buf[0] 在整个输出流中的绝对偏移
+        self.total = 0          # 已产生的总字节数
+        self.alive = True
+        self.exit_code = None
+        self.last_io = time.time()
+        self.fd = None
+        self.pid = None
+        self.proc = None
+        self._closed = False
+        self._spawn()
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+
+    def _env(self):
+        env = {}
+        for k, v in os.environ.items():
+            if SECRET_KEY_RE.search(str(k)):
+                continue
+            env[str(k)] = str(v)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        env["PS1"] = r"\[\e[1;32m\]\u@newera\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ "
+        env["CHERE_INVOKING"] = "1"
+        return env
+
+    def _safe_cwd(self):
+        cwd = str(self.cwd or "").strip()
+        try:
+            if cwd and os.path.isdir(cwd):
+                return cwd
+        except Exception:
+            pass
+        fallback = WIN_WORK_DIR if self.os_name == "windows" else "/root/neswork"
+        try:
+            os.makedirs(fallback, exist_ok=True)
+        except Exception:
+            pass
+        return fallback if os.path.isdir(fallback) else (os.path.expanduser("~") or "/")
+
+    def _set_winsize_fd(self, fd, rows, cols):
+        if not _fcntl_mod or not _termios_mod:
+            return
+        try:
+            _fcntl_mod.ioctl(fd, _termios_mod.TIOCSWINSZ,
+                             struct.pack("HHHH", int(rows), int(cols), 0, 0))
+        except Exception:
+            pass
+
+    def _spawn(self):
+        cwd = self._safe_cwd()
+        env = self._env()
+        if self.os_name == "windows":
+            from winpty import PtyProcess  # python 包 pywinpty
+            shell = shutil.which("bash") or WIN_BASH
+            if shell and os.path.isfile(shell):
+                argv = [shell, "--login", "-i"]
+            else:
+                argv = ["powershell.exe", "-NoLogo"]
+            try:
+                self.proc = PtyProcess.spawn(argv, cwd=cwd, env=env,
+                                             dimensions=(self.rows, self.cols))
+            except TypeError:
+                self.proc = PtyProcess.spawn(argv, cwd=cwd, env=env)
+            try:
+                self.proc.setwinsize(self.rows, self.cols)
+            except Exception:
+                pass
+            return
+        shell = shutil.which("bash") or "/bin/bash"
+        if not os.path.isfile(shell):
+            shell = "/bin/sh"
+        pid, fd = _pty_mod.fork()
+        if pid == 0:
+            try:
+                os.chdir(cwd)
+            except Exception:
+                pass
+            try:
+                os.execvpe(shell, [shell, "-i"], env)
+            except Exception:
+                os._exit(127)
+        self.pid = pid
+        self.fd = fd
+        self._set_winsize_fd(fd, self.rows, self.cols)
+
+    def _append(self, data):
+        if not data:
+            return
+        with self.cond:
+            self.buf.extend(data)
+            self.total += len(data)
+            if len(self.buf) > PTY_MAX_BUF:
+                drop = len(self.buf) - PTY_MAX_BUF
+                del self.buf[:drop]
+                self.start += drop
+            self.last_io = time.time()
+            self.cond.notify_all()
+
+    def _mark_dead(self, code=None):
+        with self.cond:
+            if not self.alive and self.exit_code is not None:
+                return
+            self.alive = False
+            self.exit_code = code
+            self.cond.notify_all()
+
+    def _read_loop(self):
+        code = None
+        if self.os_name == "windows":
+            try:
+                while True:
+                    try:
+                        chunk = self.proc.read(8192)
+                    except EOFError:
+                        break
+                    except Exception:
+                        break
+                    if not chunk:
+                        break
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", "replace")
+                    self._append(chunk)
+            finally:
+                try:
+                    if self.proc.isalive():
+                        self.proc.terminate(force=True)
+                except Exception:
+                    pass
+                try:
+                    code = self.proc.exitstatus
+                except Exception:
+                    code = None
+                self._mark_dead(code)
+            return
+        import select as _select
+        try:
+            while not STOP.is_set():
+                try:
+                    ready, _, _ = _select.select([self.fd], [], [], 0.4)
+                except Exception:
+                    ready = []
+                if ready:
+                    try:
+                        chunk = os.read(self.fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    self._append(chunk)
+                try:
+                    wpid, status = os.waitpid(self.pid, os.WNOHANG)
+                    if wpid == self.pid:
+                        if os.WIFEXITED(status):
+                            code = os.WEXITSTATUS(status)
+                        elif os.WIFSIGNALED(status):
+                            code = -os.WTERMSIG(status)
+                        break
+                except ChildProcessError:
+                    break
+                except Exception:
+                    pass
+        finally:
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+            for _ in range(25):
+                try:
+                    wpid, status = os.waitpid(self.pid, os.WNOHANG)
+                except Exception:
+                    wpid = 0
+                if wpid == self.pid:
+                    if os.WIFEXITED(status):
+                        code = os.WEXITSTATUS(status)
+                    elif os.WIFSIGNALED(status):
+                        code = -os.WTERMSIG(status)
+                    break
+                if code is not None:
+                    break
+                if not self.alive and STOP.is_set():
+                    break
+                time.sleep(0.02)
+            self.fd = None
+            self._mark_dead(code)
+
+    def write_bytes(self, data):
+        if not data:
+            return True
+        with self.cond:
+            self.last_io = time.time()
+        try:
+            if self.os_name == "windows":
+                self.proc.write(data.decode("utf-8", "replace"))
+            else:
+                if self.fd is None:
+                    return False
+                os.write(self.fd, data)
+            return True
+        except Exception:
+            return False
+
+    def resize(self, cols, rows):
+        self.cols = max(20, min(400, int(cols or 80)))
+        self.rows = max(5, min(200, int(rows or 24)))
+        with self.cond:
+            self.last_io = time.time()
+        try:
+            if self.os_name == "windows":
+                self.proc.setwinsize(self.rows, self.cols)
+            else:
+                if self.fd is not None:
+                    self._set_winsize_fd(self.fd, self.rows, self.cols)
+        except Exception:
+            pass
+
+    def read(self, since=0, timeout=15.0):
+        try:
+            since_i = int(since or 0)
+        except Exception:
+            since_i = 0
+        with self.cond:
+            self.last_io = time.time()
+            reset = False
+            if since_i <= 0:
+                # 首次/新标签：先等一小会儿拿初始提示符；有历史缓冲则全量回放
+                if self.total == 0 and self.alive:
+                    self.cond.wait(min(float(timeout), 2.0))
+                data = bytes(self.buf)
+                seq = self.total
+            elif since_i < self.start or since_i > self.total:
+                data = bytes(self.buf)
+                seq = self.total
+                reset = True
+            else:
+                deadline = time.time() + max(0.2, min(float(timeout), 25.0))
+                while self.total <= since_i and self.alive and not STOP.is_set():
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    self.cond.wait(min(left, 1.0))
+                if since_i < self.start:
+                    data = bytes(self.buf)
+                    seq = self.total
+                    reset = True
+                else:
+                    offset = since_i - self.start
+                    data = bytes(self.buf[offset:offset + PTY_CHUNK])
+                    seq = since_i + len(data)
+            return {
+                "ok": True, "id": self.id, "seq": seq,
+                "data_b64": base64.b64encode(data).decode("ascii"),
+                "alive": bool(self.alive), "exit_code": self.exit_code,
+                "reset": reset, "cols": self.cols, "rows": self.rows, "cwd": self.cwd,
+            }
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.os_name == "windows":
+                if self.proc and self.proc.isalive():
+                    self.proc.terminate(force=True)
+            elif self.pid:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(self.pid, sig)
+                    except Exception:
+                        try:
+                            os.kill(self.pid, sig)
+                        except Exception:
+                            pass
+                    time.sleep(0.15)
+                    try:
+                        wpid, _ = os.waitpid(self.pid, os.WNOHANG)
+                        if wpid:
+                            break
+                    except Exception:
+                        break
+        except Exception:
+            pass
+        self._mark_dead(self.exit_code)
+
+
+class PtyManager:
+    def __init__(self, os_name, max_sessions=24, idle_timeout=14400):
+        self.os_name = os_name
+        self.max_sessions = max_sessions
+        self.idle_timeout = idle_timeout
+        self.sessions = {}
+        self.lock = threading.RLock()
+
+    def _cleanup_locked(self):
+        now = time.time()
+        for sid, s in list(self.sessions.items()):
+            if not s.alive and now - s.last_io > 60:
+                s.close()
+                self.sessions.pop(sid, None)
+            elif s.alive and now - s.last_io > self.idle_timeout:
+                s.close()
+                self.sessions.pop(sid, None)
+        if len(self.sessions) > self.max_sessions:
+            ordered = sorted(self.sessions.items(), key=lambda kv: kv[1].last_io)
+            for sid, s in ordered[:len(self.sessions) - self.max_sessions]:
+                s.close()
+                self.sessions.pop(sid, None)
+
+    def open(self, params):
+        sid = str(params.get("id") or "").strip()
+        if not sid or len(sid) > 80 or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in sid):
+            return {"ok": False, "error": "非法终端会话 ID"}
+        try:
+            cols = max(20, min(400, int(params.get("cols") or 100)))
+            rows = max(5, min(200, int(params.get("rows") or 30)))
+        except Exception:
+            cols, rows = 100, 30
+        cwd = str(params.get("cwd") or "").strip()
+        with self.lock:
+            self._cleanup_locked()
+            s = self.sessions.get(sid)
+            if s and s.alive:
+                s.resize(cols, rows)
+                return {"ok": True, "id": sid, "already": True, "cols": s.cols,
+                        "rows": s.rows, "cwd": s.cwd, "pid": s.pid or 0}
+            if s:
+                s.close()
+                self.sessions.pop(sid, None)
+            try:
+                s = PtySession(sid, cwd, cols, rows, self.os_name)
+            except Exception as e:
+                return {"ok": False, "error": "启动终端失败：%s" % (str(e) or e.__class__.__name__)[:240]}
+            self.sessions[sid] = s
+            return {"ok": True, "id": sid, "already": False, "cols": s.cols,
+                    "rows": s.rows, "cwd": s.cwd, "pid": s.pid or 0}
+
+    def _get(self, sid):
+        with self.lock:
+            return self.sessions.get(str(sid or ""))
+
+    def read(self, params):
+        s = self._get(params.get("id"))
+        if not s:
+            return {"ok": False, "error": "终端会话不存在"}
+        try:
+            timeout = float(params.get("timeout") or 15)
+        except Exception:
+            timeout = 15.0
+        return s.read(params.get("since") or 0, timeout)
+
+    def write(self, params):
+        s = self._get(params.get("id"))
+        if not s:
+            return {"ok": False, "error": "终端会话不存在"}
+        try:
+            data = base64.b64decode(str(params.get("data_b64") or "").encode("ascii"), validate=False)
+        except Exception:
+            return {"ok": False, "error": "输入数据格式错误"}
+        if len(data) > 2 * 1024 * 1024:
+            return {"ok": False, "error": "输入过大"}
+        if not s.alive:
+            return {"ok": False, "error": "终端会话已结束"}
+        ok = s.write_bytes(data)
+        return {"ok": bool(ok), "error": "" if ok else "写入终端失败"}
+
+    def resize(self, params):
+        s = self._get(params.get("id"))
+        if not s:
+            return {"ok": False, "error": "终端会话不存在"}
+        s.resize(params.get("cols") or 100, params.get("rows") or 30)
+        return {"ok": True, "cols": s.cols, "rows": s.rows}
+
+    def close(self, params):
+        sid = str(params.get("id") or "")
+        with self.lock:
+            s = self.sessions.pop(sid, None)
+        if s:
+            s.close()
+        return {"ok": True}
+
+    def close_all(self):
+        with self.lock:
+            items = list(self.sessions.values())
+            self.sessions.clear()
+        for s in items:
+            s.close()
+
+
 # ---------------------------------------------------------------- job loop
 def job_loop(os_name):
     bops = BrowserOps(max_sessions=2, idle_timeout=300)
@@ -2456,7 +2871,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -2467,7 +2885,7 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": STATE["busy"], "job": STATE["job"],
                 "sessions": STATE["sessions"], "done": STATE["done"],
                 "uptime": int(time.time() - STATE["started"]), "last_error": STATE["last_error"],
-                "mcp": True, "mcp_path": "/mcp",
+                "mcp": True, "mcp_path": "/mcp", "pty": True,
                 "run_id": STATE["run_id"], "started_at": int(STATE["started"]),
             })
         elif path == "/log":
@@ -2486,6 +2904,8 @@ class Handler(BaseHTTPRequestHandler):
             self._upload_list()
         elif path == "/download":
             self._download()
+        elif path == "/pty/read":
+            self._pty_get()
         elif path == "/mcp":
             # MCP over HTTP：GET 只用于探测，实际调用走 POST JSON-RPC
             self._send(200, {"ok": True, "mcp": True, "protocol": mcp_server.PROTOCOL,
@@ -2662,8 +3082,66 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "files": out})
 
 
+    def _pty_authed(self):
+        token = os.environ.get("AI_WORKER_TOKEN", "")
+        got = self.headers.get("X-Worker-Token", "")
+        if not token or not got or not _safe_eq(token, got):
+            self._send(403, {"ok": False, "error": "invalid worker token"})
+            return False
+        return True
+
+    def _pty_get(self):
+        if not self._pty_authed():
+            return
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        sid = (q.get("id") or [""])[0]
+        try:
+            since = int((q.get("since") or ["0"])[0] or 0)
+        except Exception:
+            since = 0
+        try:
+            timeout = float((q.get("timeout") or ["15"])[0] or 15)
+        except Exception:
+            timeout = 15.0
+        if PTY_MGR is None:
+            self._send(503, {"ok": False, "error": "终端服务未启动"})
+            return
+        self._send(200, PTY_MGR.read({"id": sid, "since": since, "timeout": timeout}))
+
+    def _pty_post(self):
+        if not self._pty_authed():
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 4 * 1024 * 1024:
+                raise ValueError("bad length")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("bad body")
+        except Exception:
+            self._send(400, {"ok": False, "error": "bad request"})
+            return
+        if PTY_MGR is None:
+            self._send(503, {"ok": False, "error": "终端服务未启动"})
+            return
+        path = self.path.split("?")[0]
+        if path == "/pty/open":
+            out = PTY_MGR.open(body)
+        elif path == "/pty/write":
+            out = PTY_MGR.write(body)
+        elif path == "/pty/resize":
+            out = PTY_MGR.resize(body)
+        elif path == "/pty/close":
+            out = PTY_MGR.close(body)
+        else:
+            out = {"ok": False, "error": "not found"}
+        self._send(200 if out.get("ok") else 400, out)
+
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path in ("/pty/open", "/pty/write", "/pty/resize", "/pty/close"):
+            self._pty_post()
+            return
         if path == "/upload":
             self._upload()
             return
@@ -2946,6 +3424,8 @@ def main():
     })
     STATE["os"] = args.os
     STATE["slot"] = args.slot
+    global PTY_MGR
+    PTY_MGR = PtyManager(args.os, max_sessions=24, idle_timeout=14400)
     STATE["worker_id"] = ("linux-%d" if args.os == "linux" else "win-%d") % args.slot
     STATE["started"] = time.time()
 
@@ -2991,6 +3471,11 @@ def main():
         server.serve_forever(poll_interval=1)
     finally:
         STOP.set()
+        try:
+            if PTY_MGR is not None:
+                PTY_MGR.close_all()
+        except Exception:
+            pass
         try:
             server.server_close()
         except Exception:
