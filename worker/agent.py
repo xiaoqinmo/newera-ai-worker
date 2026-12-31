@@ -1636,25 +1636,47 @@ class ProjectOps:
             out[self._clean_path(path)] = str(content if content is not None else "")
         return out
 
-    def _write(self, d, files):
+    def _write(self, d, files, tolerant=False):
+        warnings = []
         for path, content in files.items():
             full = os.path.abspath(os.path.join(d, path))
             if not full.startswith(os.path.abspath(d) + os.sep):
                 continue
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(content)
+            try:
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(content)
+            except PermissionError:
+                # Windows 上正在运行的 exe 无法覆盖：保留旧文件，继续写其它文件
+                if tolerant and os.path.exists(full):
+                    warnings.append(path)
+                    continue
+                raise
+        return warnings
 
     def init(self, params):
         cid = params.get("cid") or ""
         with self.lock:
             d = self._dir(cid)
-            shutil.rmtree(d, ignore_errors=True)
-            os.makedirs(d, exist_ok=True)
             files = self._files(params)
-            self._write(d, files)
+            # 逐项清理旧文件：被占用（如正在运行的 exe）的删不掉就保留，
+            # 不能像以前那样 rmtree 删一半再写失败，把源码目录整没。
+            if os.path.isdir(d):
+                for root, dirs, names in os.walk(d, topdown=False):
+                    for name in names:
+                        try:
+                            os.remove(os.path.join(root, name))
+                        except Exception:
+                            pass
+                    for dn in dirs:
+                        try:
+                            os.rmdir(os.path.join(root, dn))
+                        except Exception:
+                            pass
+            os.makedirs(d, exist_ok=True)
+            warnings = self._write(d, files, tolerant=True)
         return {"ok": True, "action": "project_init", "project_dir": d,
-                "files": sorted(files), "count": len(files)}
+                "files": sorted(files), "count": len(files), "warnings": warnings}
 
     def write(self, params):
         cid = params.get("cid") or ""
