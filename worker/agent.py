@@ -1186,7 +1186,12 @@ class DesktopOps:
             if not ok2:
                 return {"ok": False, "action": "desktop_env",
                         "error": "桌面已创建但切换失败：%s" % err2}
-            shot = self._shot(None)
+            shot = (None, (0, 0))
+            try:
+                if self._windows():
+                    shot = self._shot(None)
+            except Exception:
+                pass
             return self._result("desktop_env", "d_env", shot,
                                 {"desktop": name, "desktop_active": True, "op": "create"})
         if action in ("leave", "off", "default", "exit", "close"):
