@@ -980,6 +980,17 @@ class DesktopOps:
             pass
         if extra:
             out.update(extra)
+        try:
+            if self.os_name == "windows" and self._wn and win and win.get("pid"):
+                cnt = len(self._wn.windows_of_pid(int(win["pid"])))
+                if cnt >= 2:
+                    out["program_windows"] = cnt
+                    if out.get("scope") != "all":
+                        out["note"] = ("该程序当前有 %d 个窗口。本图按点击坐标口径只画当前窗口；"
+                                       "要确认多窗口效果（比如关一个弹两个）请再调 desktop_screenshot，"
+                                       "scope 留空即自动合成全部窗口。" % cnt)
+        except Exception:
+            pass
         return out
 
     def _win_point(self, win, x, y):
@@ -1119,8 +1130,77 @@ class DesktopOps:
                 s = self.sessions.get(sid)
                 if s:
                     s["window"] = win
-        shot = self._shot(win, crop=params.get("crop"), trim=bool(params.get("trim")))
-        return self._result("desktop_screenshot", sid or "d_desktop", shot, win=win)
+        scope = str(params.get("scope") or params.get("range") or "auto").strip().lower()
+        if scope in ("", "auto", "default"):
+            scope = "auto"
+        shot, meta = self._shot_scope(win, scope, crop=params.get("crop"),
+                                     trim=bool(params.get("trim")))
+        if meta.get("scope") == "all":
+            win = None
+        return self._result("desktop_screenshot", sid or "d_desktop", shot, meta, win=win)
+
+    def _shot_scope(self, win, scope="auto", crop=None, trim=False):
+        """按 scope 决定截图范围：window=当前窗口，all=同一程序全部窗口拼图，auto=多窗口时拼图，screen=整屏。"""
+        scope = str(scope or "auto").lower()
+        if self.os_name != "windows" or not self._wn:
+            return self._shot(win, crop, trim), {"scope": "window", "window_count": 1}
+        if scope in ("screen", "full", "desktop"):
+            try:
+                img = self._wn.capture_full_screen()
+                b64, size = self._wn.encode_png(img)
+                self.last_meta = {"hwnd": 0, "shot_size": list(size), "capture": "full-screen"}
+                return (b64, tuple(size)), {"scope": "screen",
+                                            "desktop": self._wn.desktop_state()}
+            except Exception:
+                return self._shot(win, crop, trim), {"scope": "window", "window_count": 1}
+        pid = int((win or {}).get("pid") or 0)
+        if pid and scope in ("all", "auto"):
+            try:
+                wins = [w for w in self._wn.windows_of_pid(pid) if not w.get("minimized")]
+            except Exception:
+                wins = []
+            if len(wins) >= 2:
+                try:
+                    img, umeta = self._wn.capture_windows(wins)
+                except Exception:
+                    img, umeta = None, {}
+                if img is not None:
+                    b64, size = self._wn.encode_png(img)
+                    self.last_meta = {"hwnd": 0, "shot_size": list(size), "capture": "union"}
+                    return (b64, tuple(size)), {"scope": "all", "window_count": len(wins),
+                                                "union": umeta, "program_windows": len(wins)}
+        return self._shot(win, crop, trim), {"scope": "window", "window_count": 1}
+
+    def env_op(self, params):
+        """独立桌面：create=建一个干净桌面并切过去，leave=切回默认桌面，status=看状态。"""
+        action = str(params.get("action") or params.get("op") or "status").strip().lower()
+        if self.os_name != "windows" or not self._wn:
+            return {"ok": False, "action": "desktop_env",
+                    "error": "独立桌面仅在 Windows 工具机可用"}
+        name = str(params.get("name") or "NES-App").strip() or "NES-App"
+        if action in ("create", "enter", "open", "on"):
+            ok, err = self._wn.create_desktop(name)
+            if not ok:
+                return {"ok": False, "action": "desktop_env", "error": err}
+            ok2, err2 = self._wn.switch_desktop(name)
+            if not ok2:
+                return {"ok": False, "action": "desktop_env",
+                        "error": "桌面已创建但切换失败：%s" % err2}
+            shot = self._shot(None)
+            return self._result("desktop_env", "d_env", shot,
+                                {"desktop": name, "desktop_active": True, "op": "create"})
+        if action in ("leave", "off", "default", "exit", "close"):
+            ok, err = self._wn.switch_default_desktop()
+            if not ok:
+                return {"ok": False, "action": "desktop_env", "error": err,
+                        "sessions": self.count()}
+            if str(params.get("close") or "").lower() in ("1", "true", "yes", "on"):
+                self._wn.close_desktop()
+            return {"ok": True, "action": "desktop_env", "op": "leave",
+                    "desktop_active": False, "desktop": self._wn.desktop_state(),
+                    "sessions": self.count()}
+        return {"ok": True, "action": "desktop_env", "op": "status",
+                "desktop": self._wn.desktop_state(), "sessions": self.count()}
 
     def click(self, params):
         sid = params.get("session_id")
@@ -1379,7 +1459,7 @@ class DesktopOps:
                     "desktop_key": self.key, "desktop_windows": self.windows_list,
                     "desktop_focus": self.focus, "desktop_drag": self.drag,
                     "desktop_scroll": self.scroll, "desktop_double_click": self.double_click,
-                    "desktop_key_combo": self.key_combo,
+                    "desktop_key_combo": self.key_combo, "desktop_env": self.env_op,
                 }.get(action)
                 if not fn:
                     return {"ok": False, "error": "不支持的应用工具动作: %s" % action, "sessions": self.count()}
@@ -1394,6 +1474,14 @@ class DesktopOps:
         if self.os_name != "windows":
             self.sessions.clear()
             return
+        # 独立桌面必须先切回默认桌面，否则用户连不回自己的桌面
+        try:
+            import win_native
+            if win_native.desktop_state().get("active"):
+                win_native.switch_default_desktop()
+            win_native.close_desktop()
+        except Exception:
+            pass
         try:
             import win_native
         except Exception:
