@@ -2484,6 +2484,8 @@ class Handler(BaseHTTPRequestHandler):
                              "lines": ["%s %s" % (x[1], x[2]) for x in items]})
         elif path == "/uploads":
             self._upload_list()
+        elif path == "/download":
+            self._download()
         elif path == "/mcp":
             # MCP over HTTP：GET 只用于探测，实际调用走 POST JSON-RPC
             self._send(200, {"ok": True, "mcp": True, "protocol": mcp_server.PROTOCOL,
@@ -2593,6 +2595,54 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, {"ok": True, "name": name, "size": length,
                          "sha256": h.hexdigest(), "path": path})
+
+    def _download(self):
+        from urllib.parse import urlparse, parse_qs, quote
+        q = parse_qs(urlparse(self.path).query)
+        token = (q.get("token") or [""])[0]
+        info = verify_upload_token(token)
+        if not info or not info.get("dl"):
+            self._send(403, {"ok": False, "error": "下载令牌无效或已过期"})
+            return
+        rel = str(info.get("path") or "").replace("\\", "/").strip().lstrip("/")
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            self._send(400, {"ok": False, "error": "非法文件路径"})
+            return
+        base = WIN_WORK_DIR if IS_WIN else "/root/neswork"
+        root = os.path.realpath(base)
+        full = os.path.realpath(os.path.join(root, *parts))
+        if not (full == root or full.startswith(root + os.sep)) or not os.path.isfile(full):
+            self._send(404, {"ok": False, "error": "文件不存在或已失效"})
+            return
+        name = os.path.basename(full) or str(info.get("name") or "download")
+        try:
+            size = os.path.getsize(full)
+            f = open(full, "rb")
+        except Exception as e:
+            self._send(500, {"ok": False, "error": "读取文件失败：%s" % str(e)[:120]})
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            while True:
+                chunk = f.read(1024 * 256)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+
 
     def _upload_list(self):
         from urllib.parse import urlparse, parse_qs
