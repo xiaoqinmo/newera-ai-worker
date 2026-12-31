@@ -831,6 +831,35 @@ class DesktopOps:
                 return info
         return win
 
+    def _win_for_sessions(self, sid=""):
+        """按会话 pid 找窗口，避免点到前台别的程序（终端等）。"""
+        if not self._wn:
+            return None
+        s = (self.sessions or {}).get(self._norm_sid(sid) or "") or {}
+        pid = int(s.get("pid") or 0)
+        try:
+            wins = self._wn.list_windows()
+        except Exception:
+            wins = []
+        if pid:
+            own = [w for w in wins if int(w.get("pid") or 0) == pid and w.get("w", 0) >= 30]
+            if own:
+                own.sort(key=lambda w: -(w["w"] * w["h"]))
+                return own[0]
+        try:
+            items = sorted((self.sessions or {}).items(),
+                           key=lambda kv: ((kv[1] or {}).get("last") or (kv[1] or {}).get("created") or 0),
+                           reverse=True)
+        except Exception:
+            items = []
+        for _sid, v in items:
+            hwnd = int((((v or {}).get("window")) or {}).get("hwnd") or 0)
+            if hwnd:
+                info = self._wn.window_info(hwnd)
+                if info:
+                    return info
+        return None
+
     def _title_matches(self, app, title):
         low = (title or "").lower()
         app = str(app or "").lower()
@@ -1031,8 +1060,17 @@ class DesktopOps:
             if hwnd and self._wn:
                 win = self._wn.window_info(hwnd)
         if not win:
+            win = self._win_for_sessions(sid)
+        if not win:
             win = self._active_window()
         if win and self._wn:
+            # 目标窗口必须属于本会话启动的进程，避免点到前台的终端/别的程序
+            _s = (self.sessions or {}).get(self._norm_sid(sid) or "") or {}
+            _pid = int(_s.get("pid") or 0)
+            if _pid and int(win.get("pid") or 0) and int(win.get("pid")) != _pid:
+                _own = self._win_for_sessions(sid)
+                if _own and int(_own.get("pid") or 0) == _pid:
+                    win = _own
             self._wn.activate_window(win["hwnd"])
             time.sleep(0.16)
             fresh = self._wn.window_info(win["hwnd"])
