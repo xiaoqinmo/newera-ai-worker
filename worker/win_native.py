@@ -874,6 +874,11 @@ def launch_process(params):
     if not cwd or not os.path.isdir(cwd):
         cwd = r"C:\workspace\neswork" if os.path.isdir(r"C:\workspace\neswork") else tempfile.gettempdir()
     ext = os.path.splitext(exe)[1].lower()
+    desk = _desktop_name() if _desktop_active() else ""
+    if desk and ext not in (".bat", ".cmd", ".lnk"):
+        p = _spawn_on_desktop(exe, arg_list, cwd, desk)
+        if p is not None:
+            return p, exe, arg_list, ""
     try:
         if ext in (".bat", ".cmd"):
             cmdline = '"%s" %s' % (exe, " ".join(subprocess.list2cmdline([a]) for a in arg_list))
@@ -894,3 +899,256 @@ def kill_pid(pid):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 多窗口与独立桌面
+def _desktop_state():
+    return _DESKTOP
+
+
+def _desktop_name():
+    return str(_DESKTOP.get("name") or "")
+
+
+def _desktop_active():
+    return bool(_DESKTOP.get("active"))
+
+
+def windows_of_pid(pid, include_minimized=True):
+    """取某个进程的全部顶层窗口（多窗口程序靠它一次拿全）。"""
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return []
+    if pid <= 0:
+        return []
+    out = []
+    for w in list_windows(include_minimized=include_minimized):
+        if int(w.get("pid") or 0) == pid:
+            out.append(w)
+    out.sort(key=lambda w: (int(w.get("y") or 0), int(w.get("x") or 0)))
+    return out
+
+
+def capture_windows(wins, pad=10, bg=(20, 22, 26)):
+    """把同一程序的多个窗口按真实位置拼成一张图：只含这些窗口，不含桌面。
+
+    单窗口时结果就等于该窗口本身，所以“只有一个小窗口”的情形会自然退化成单窗口截图。
+    """
+    from PIL import Image, ImageDraw
+    if not wins:
+        return None, {"count": 0, "shown": 0}
+    sw, sh = _screen_size()
+    vis, off = [], []
+    for w in wins:
+        if int(w.get("w") or 0) < 20 or int(w.get("h") or 0) < 20:
+            off.append(w)
+            continue
+        if w.get("minimized"):
+            off.append(w)
+            continue
+        if sw and sh:
+            if (w["x"] + w["w"] <= 0 or w["y"] + w["h"] <= 0
+                    or w["x"] >= sw or w["y"] >= sh):
+                off.append(w)
+                continue
+        vis.append(w)
+    if not vis:
+        return None, {"count": len(wins), "shown": 0, "offscreen": len(off)}
+    minx = min(int(w["x"]) for w in vis) - pad
+    miny = min(int(w["y"]) for w in vis) - pad
+    maxx = max(int(w["x"]) + int(w["w"]) for w in vis) + pad
+    maxy = max(int(w["y"]) + int(w["h"]) for w in vis) + pad
+    if sw and sh:
+        minx, miny = max(0, minx), max(0, miny)
+        maxx, maxy = min(sw, maxx), min(sh, maxy)
+    cw, ch = max(40, maxx - minx), max(40, maxy - miny)
+    canvas = Image.new("RGB", (cw, ch), bg)
+    draw = ImageDraw.Draw(canvas)
+    shown, missing = 0, 0
+    for w in vis:
+        img = _print_window_image(wt.HWND(w["hwnd"]), w["w"], w["h"])
+        if img is None:
+            img = _screen_grab(w)
+        if img is None:
+            missing += 1
+            continue
+        try:
+            canvas.paste(img, (int(w["x"]) - minx, int(w["y"]) - miny))
+            shown += 1
+        except Exception:
+            missing += 1
+    for i, w in enumerate(vis, 1):
+        ox, oy = int(w["x"]) - minx, int(w["y"]) - miny
+        try:
+            draw.rectangle([ox - 1, oy - 1, ox + int(w["w"]), oy + int(w["h"])],
+                           outline=(90, 200, 255))
+            draw.rectangle([ox, oy, ox + 26, oy + 15], fill=(90, 200, 255))
+            draw.text((ox + 4, oy + 2), "#%d" % i, fill=(0, 0, 0))
+        except Exception:
+            pass
+    meta = {"count": len(wins), "shown": shown, "missing": missing,
+            "offscreen": len(off), "rect": [minx, miny, cw, ch],
+            "titles": [w.get("title") or "" for w in vis]}
+    return canvas, meta
+
+
+class _DesktopHandle(object):
+    pass
+
+
+def _desk_name_of(handle):
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        need = wt.DWORD(0)
+        if user32.GetUserObjectInformationW(handle, 2, buf, ctypes.sizeof(buf),
+                                            ctypes.byref(need)):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def create_desktop(name="NES-App"):
+    """建一个独立的 Win32 桌面（不是任务视图里的虚拟桌面）：上面只有本任务启动的程序。"""
+    name = str(name or "NES-App").strip() or "NES-App"
+    if _DESKTOP.get("handle"):
+        return True, ""
+    try:
+        handle = user32.CreateDesktopW(name, None, None, 0, 0x10000000, None)
+    except Exception as e:
+        return False, "创建独立桌面异常：%s" % str(e)[:160]
+    if not handle:
+        return False, "创建独立桌面失败（错误码 %s）" % ctypes.get_last_error()
+    _DESKTOP["handle"] = handle
+    _DESKTOP["name"] = name
+    return True, ""
+
+
+def switch_desktop(name=""):
+    handle = _DESKTOP.get("handle")
+    if not handle:
+        return False, "还没有独立桌面，请先 create"
+    if not _desktop_active():
+        try:
+            if int(user32.GetForegroundWindow() or 0):
+                pass
+        except Exception:
+            pass
+        pass
+    ok = user32.SwitchDesktop(handle)
+    if not ok:
+        return False, "切换到独立桌面失败（错误码 %s）" % ctypes.get_last_error()
+    _DESKTOP["active"] = True
+    time.sleep(0.4)
+    return True, ""
+
+
+def switch_default_desktop():
+    try:
+        handle = user32.OpenDesktopW("Default", 0, False, 0x10000000)
+    except Exception as e:
+        return False, "打开默认桌面异常：%s" % str(e)[:160]
+    if not handle:
+        return False, "打开默认桌面失败（错误码 %s）" % ctypes.get_last_error()
+    ok = user32.SwitchDesktop(handle)
+    try:
+        user32.CloseDesktop(handle)
+    except Exception:
+        pass
+    _DESKTOP["active"] = False
+    return (True, "") if ok else (False, "切回默认桌面失败（错误码 %s）" % ctypes.get_last_error())
+
+
+def close_desktop():
+    handle = _DESKTOP.get("handle")
+    _DESKTOP["active"] = False
+    _DESKTOP["handle"] = None
+    name = _DESKTOP.get("name")
+    _DESKTOP["name"] = ""
+    if handle:
+        try:
+            user32.CloseDesktop(handle)
+        except Exception:
+            pass
+    return name
+
+
+def desktop_state():
+    return {"name": _DESKTOP.get("name") or "", "active": bool(_DESKTOP.get("active")),
+            "current": _desk_name_of(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()))}
+
+
+class _Proc(object):
+    """CreateProcessW 启动的进程壳，提供 .pid 与 .poll()，与 subprocess.Popen 用法一致。"""
+
+    def __init__(self, pid):
+        self.pid = int(pid)
+
+    def poll(self):
+        return None
+
+
+def _spawn_on_desktop(exe, arg_list, cwd, desktop):
+    try:
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(STARTUPINFOW)
+        si.lpDesktop = desktop
+        pi = PROCESS_INFORMATION()
+        cmdline = subprocess.list2cmdline([exe] + [str(a) for a in (arg_list or [])])
+        ok = kernel32.CreateProcessW(exe, cmdline, None, None, False,
+                                     0x00000200 | 0x08000000,
+                                     None, cwd or None,
+                                     ctypes.byref(si), ctypes.byref(pi))
+        if not ok:
+            return None
+        try:
+            kernel32.CloseHandle(pi.hThread)
+            kernel32.CloseHandle(pi.hProcess)
+        except Exception:
+            pass
+        return _Proc(pi.dwProcessId)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 独立桌面 ctypes 声明
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+                ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+                ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+                ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
+                ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+                ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+                ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD)]
+
+
+_DESKTOP = {"handle": None, "name": "", "active": False}
+
+user32.CreateDesktopW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p,
+                                  wt.DWORD, wt.DWORD, ctypes.c_void_p]
+user32.CreateDesktopW.restype = ctypes.c_void_p
+user32.OpenDesktopW.argtypes = [ctypes.c_wchar_p, wt.DWORD, wt.BOOL, wt.DWORD]
+user32.OpenDesktopW.restype = ctypes.c_void_p
+user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+user32.CloseDesktop.restype = wt.BOOL
+user32.SwitchDesktop.argtypes = [ctypes.c_void_p]
+user32.SwitchDesktop.restype = wt.BOOL
+user32.GetThreadDesktop.argtypes = [wt.DWORD]
+user32.GetThreadDesktop.restype = ctypes.c_void_p
+user32.GetUserObjectInformationW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                             wt.DWORD, ctypes.POINTER(wt.DWORD)]
+user32.GetUserObjectInformationW.restype = wt.BOOL
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+kernel32.CreateProcessW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p,
+                                    ctypes.c_void_p, wt.BOOL, wt.DWORD, ctypes.c_void_p,
+                                    ctypes.c_wchar_p, ctypes.POINTER(STARTUPINFOW),
+                                    ctypes.POINTER(PROCESS_INFORMATION)]
+kernel32.CreateProcessW.restype = wt.BOOL
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CloseHandle.restype = wt.BOOL
