@@ -26,6 +26,12 @@ WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
 
 user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
+# 枚举指定桌面上的窗口（专属桌面里的程序窗口只能这样拿到）
+try:
+    user32.EnumDesktopWindows.argtypes = [wt.HANDLE, WNDENUMPROC, wt.LPARAM]
+    user32.EnumDesktopWindows.restype = wt.BOOL
+except Exception:
+    pass
 user32.IsWindow.argtypes = [wt.HWND]
 user32.IsWindow.restype = wt.BOOL
 user32.IsWindowVisible.argtypes = [wt.HWND]
@@ -279,31 +285,60 @@ def _skip_window(info):
     return False
 
 
-def list_windows(include_minimized=True):
-    out = []
+def _enum_windows(on_win):
+    """回调式枚举，去重后交给 on_win(info)。"""
+    seen = set()
+    state = {"cb": None}
 
     def cb(hwnd, _lp):
         try:
-            if not user32.IsWindowVisible(hwnd):
+            if not hwnd or hwnd in seen:
                 return True
+            seen.add(hwnd)
             info = window_info(hwnd)
-            if not info or _skip_window(info):
+            if not info:
                 return True
-            if info["hwnd"] == int(user32.GetForegroundWindow() or 0) and info["minimized"]:
-                return True
-            if not include_minimized and info["minimized"]:
-                return True
-            if info["w"] < 30 or info["h"] < 30:
-                return True
-            out.append(info)
+            on_win(info)
         except Exception:
             pass
         return True
 
+    proc = WNDENUMPROC(cb)
+    state["cb"] = proc  # 防回调对象被回收
     try:
-        user32.EnumWindows(WNDENUMPROC(cb), 0)
+        user32.EnumWindows(proc, 0)
     except Exception:
         pass
+    # 专属桌面：工作线程可能还在默认桌面，EnumWindows 看不到它，这里补一次
+    handle = _DESKTOP.get("handle")
+    if handle:
+        try:
+            user32.EnumDesktopWindows(handle, proc, 0)
+        except Exception:
+            pass
+    return state
+
+
+def list_windows(include_minimized=True):
+    out = []
+
+    def on_win(info):
+        try:
+            if not user32.IsWindowVisible(info["hwnd"]):
+                return
+            if _skip_window(info):
+                return
+            if info["hwnd"] == int(user32.GetForegroundWindow() or 0) and info["minimized"]:
+                return
+            if not include_minimized and info["minimized"]:
+                return
+            if info["w"] < 30 or info["h"] < 30:
+                return
+            out.append(info)
+        except Exception:
+            pass
+
+    _enum_windows(on_win)
     return out
 
 
