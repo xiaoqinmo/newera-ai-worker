@@ -586,6 +586,7 @@ class DesktopOps:
         self._clip = None
         self._wn = None
         self.last_meta = {}
+        self._shot_md5 = {}   # 每个会话上一张截图的指纹，用来判断点击/按键有没有生效
         if os_name == "windows":
             setup_windows_env()
             try:
@@ -976,6 +977,22 @@ class DesktopOps:
             elements = self._ocr_elements(data or "")
             if elements:
                 out["elements"] = elements
+        except Exception:
+            pass
+        # 操作前后画面是否变化：点击没生效时直接告诉模型，别让它原地重试
+        try:
+            import hashlib
+            _key = str(sid or "default")
+            if data:
+                _md5 = hashlib.md5(str(data).encode()).hexdigest()
+                _prev = self._shot_md5.get(_key)
+                out["screen_changed"] = True if _prev is None else (_prev != _md5)
+                self._shot_md5[_key] = _md5
+                if _prev and _prev == _md5 and action in (
+                        "desktop_click", "desktop_key", "desktop_type", "desktop_drag", "desktop_scroll"):
+                    out["hint"] = ("操作后画面没有变化，可能没点中目标：重新看截图确认位置；"
+                                   "或用 desktop_key 的 tab/enter/space 走键盘；"
+                                   "或先 desktop_focus 激活窗口再点击；不要重复点同一坐标")
         except Exception:
             pass
         if extra:
