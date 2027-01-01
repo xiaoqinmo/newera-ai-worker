@@ -370,6 +370,7 @@ _DESKTOP_TOOLS = {
     "desktop_type", "desktop_key_combo", "desktop_scroll", "desktop_drag",
     "desktop_windows", "desktop_focus", "desktop_active_window",
     "desktop_attach", "desktop_click_text", "desktop_solo", "desktop_send",
+    "browser_open",
 }
 
 MAX_INLINE_IMAGES = 3          # 只把最近几张画面带进模型上下文，避免撑爆
@@ -495,6 +496,16 @@ def _tool_desktop(project, cid, name, args):
         out = ("已输入「%s」%s" % (res.get("typed") or args.get("text") or "",
                                  "并回车发送" if res.get("submitted") else "")
                + "\n输入框当前内容：「%s」" % (str(res.get("value_after") or "")[:120]))
+        if res.get("check") == "unknown":
+            out += "\n【未确认】读不到输入框内容，不能确认文字是否真的输进去了；请看截图/窗口标题是否变化。"
+    elif name == "browser_open" and ok:
+        out = "已用 %s 打开 %s" % (res.get("browser") or "浏览器", res.get("url") or args.get("url") or "")
+        if res.get("window_title"):
+            out += "\n窗口标题：「%s」" % res.get("window_title")
+        if res.get("loaded"):
+            out += "（页面已加载）"
+        if res.get("note"):
+            out += "\n" + str(res.get("note"))
     elif name == "desktop_click" and ok and res.get("focus") is not None:
         out = ("已点击并成功，焦点现在在：「%s」%s" % (res.get("focus") or "未知",
                                                "（输入框，可以直接输入）" if res.get("focus_editable") else ""))
@@ -502,6 +513,8 @@ def _tool_desktop(project, cid, name, args):
         out = "已输入「%s」" % (res.get("typed") or args.get("text") or "")
         if res.get("value_after") is not None:
             out += "\n输入框当前内容：「%s」" % str(res.get("value_after"))[:120]
+        if res.get("check") == "unknown":
+            out += "\n【未确认】读不到输入框内容，不能确认文字是否真的输进去了。"
     elif name == "desktop_solo" and ok:
         out = str(res.get("output") or ("已进入单窗口显示：其它窗口最小化 %s 个，任务栏隐藏 %s 个"
                                         % (res.get("hidden_windows", 0), res.get("taskbar_hidden", 0))))
@@ -615,6 +628,16 @@ TOOL_DEFS = [
          "title": _p("窗口标题（可只写一部分）"), "hwnd": _p("窗口句柄", "integer"),
          "scope": _p("window / all / screen"), "solo": _p("截图前先只显示这个窗口", "boolean"),
          "crop": _p("裁剪区域 [x,y,w,h]"), "trim": _p("是否裁剪纯色边框", "boolean")}),
+    _fn("browser_open",
+        "用本机浏览器打开网址（Chrome 优先，没有就用 Edge / 默认浏览器），一次调用就完成，并返回窗口标题和截图。"
+        "url 可以传完整网址（如 https://www.bilibili.com）或域名（如 bilibili.com）；"
+        "传的不是网址（带空格或没有点）会自动用必应搜索。"
+        "凡是“打开浏览器访问某网站 / 用浏览器打开某某 / 搜一下什么”都用这个，"
+        "不要去点浏览器地址栏、不要按 Ctrl+L 输入网址，也不要用终端查浏览器历史或进程来确认。",
+        {"url": _p("要打开的网址或搜索词"),
+         "browser": _p("chrome / edge，默认 chrome"),
+         "new_window": _p("是否新开窗口", "boolean")},
+        ["url"]),
     _fn("desktop_click_text",
         "按文字点按钮，例如 text=“开始新对话”。内部用 UI Automation / OCR 找到控件并点击，点完自动回一张截图。"
         "要操作图形界面里的按钮优先用这个，不要写 PowerShell 脚本。",
@@ -694,6 +717,11 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "- 终端默认是 Windows PowerShell；只有需要 bash 语法时才传 shell=\"bash\"（Git Bash 可用）。\n"
                  "- 设置桌面壁纸、修改注册表、下载/生成图片、启动程序等可以直接用 terminal_exec 执行 PowerShell，"
                  "不需要桌面键鼠工具。\n"
+                 "- 打开网页一律用 browser_open（url 传网址，如 https://www.bilibili.com 或 bilibili.com；"
+                 "不是网址的词会自动必应搜索）。它一次调用就打开完并把窗口标题和截图返回来：\n"
+                 "  · 不要 desktop_attach 浏览器窗口，不要去点地址栏或按 Ctrl+L 输网址；\n"
+                 "  · 也不要用终端去查浏览器历史、进程、DNS、netstat 来“确认打开了没有”；\n"
+                 "  · 只有在页面里面要点击/输入/滚动（登录、播放、填表）时，才用 desktop_* 操作那个浏览器窗口。\n"
                  "- 要操作图形界面（点按钮、输入、看界面）就用 desktop_* 工具，不要为了点一个按钮去写 PowerShell 脚本、"
                  "也不要用 SendKeys/UIAutomation 脚本代替：\n"
                  "  · 用户自己已经在跑的软件：先 desktop_attach（title 写窗口标题的一部分）拿到 session_id 和控件清单；\n"
@@ -702,8 +730,9 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "    不要“点一下-输入-再点一下-再输入”地反复试；\n"
                  "  · desktop_click / desktop_type / desktop_send 的返回里会写“焦点在哪个控件”“输入框当前内容”，\n"
                  "    看到内容正确就说明成功了，立刻做下一步，不要重复点同一个地方；\n"
-                 "  · 每次 desktop_* 都会把这一步的画面直接给你看（点击/输入类只给操作位置附近的一小块，足够判断），\n"
-                 "    照着图判断下一步，别反复空截图；\n"
+                 "  · 看到【未确认】或“文字没进到输入框”时不要反复重试同一招：是打开网址就用 browser_open；\n"
+                 "  · 每次 desktop_* 都会把这一步的窗口截图直接给你看（返回里会写画面尺寸），照着图判断下一步，\n"
+                 "    别反复空截图；\n"
                  "  · 要给用户只看一个窗口时用 desktop_solo（其它窗口和任务栏都会藏起来），结束时 desktop_solo off=true 还原。\n"
                  "- 文件：新建/整体覆盖用 write_file，局部修改用 edit_file，查看用 read_file/list_files/search_files。\n"
                  "- 成品按用户要求放到指定位置（桌面、项目目录等）就完成了；只有用户明确要文件发到对话里才用 upload_file，\n"

@@ -612,9 +612,18 @@ class DesktopOps:
     def _windows(self):
         bad = ("hosted-compute-agent", "hostedcomputeagent", "github", "system properties", "program manager")
         if self.os_name == "windows":
+            titles = []
             try:
                 import pygetwindow as gw
-                return [w.title for w in gw.getAllWindows() if w.title and not any(b in (w.title or "").lower() for b in bad)]
+                titles = [w.title for w in gw.getAllWindows() if w.title and not any(b in (w.title or "").lower() for b in bad)]
+            except Exception:
+                titles = []
+            if titles:
+                return titles
+            # pygetwindow 在某些会话里枚举不到窗口，退回 Win32 EnumWindows
+            try:
+                return [w["title"] for w in self._enum_windows()
+                        if w.get("title") and not any(b in w["title"].lower() for b in bad)]
             except Exception:
                 return []
         try:
@@ -1372,28 +1381,132 @@ class DesktopOps:
             self._front(hwnd)
             self._uia_click(hwnd, into)
             time.sleep(0.3)
-        typed = False
+        typed = True
         if text:
             typed = self._paste_text(text)
             time.sleep(0.35)
-        # 3) 读回来确认到底进去了没有
+        # 3) 读回来确认到底进去了没有：ok=确认进去了 / mismatch=没进去 / unknown=读不到值
         after = self._uia_focused(hwnd) if hwnd else {}
         cur = str(after.get("value") or "")
-        ok_type = typed and (not after or cur.strip().endswith(text.strip()) or text.strip() in cur)
-        # 4) 回车发送
+        check = "unknown"
+        if not typed:
+            check = "mismatch"
+        elif after:
+            if text and (text.strip() in cur or cur.strip().endswith(text.strip())):
+                check = "ok"
+            elif cur and text:
+                check = "mismatch"
+        # 4) 回车发送；发完窗口标题变了（浏览器跳转）也算成功证据
         sent = False
+        before_title = (win or {}).get("title") or ""
         if submit and text:
             sent = self._press_enter()
             time.sleep(1.0)
+            if hwnd:
+                nw = self._win_rect(hwnd) or {}
+                if nw.get("title") and before_title and nw.get("title") != before_title:
+                    check = "ok"
+                    win = nw
         extra = {"typed": text, "into": into, "value_after": cur[:200],
-                 "submitted": bool(submit and sent), "focus": after.get("name") or ""}
+                 "submitted": bool(submit and sent), "focus": after.get("name") or "",
+                 "check": check}
         res = self._result("desktop_send", sid, self._shot(win), extra, win=win)
-        if not ok_type:
+        if check == "mismatch":
             res["ok"] = False
-            res["error"] = ("文字可能没进到输入框：焦点在「%s」，输入框当前内容「%s」。"
-                            "可以指定 into（输入框的名字）再试一次。"
+            res["error"] = ("文字没进到输入框：焦点在「%s」，输入框当前内容「%s」。"
+                            "要打开网址直接用 browser_open；其他情况可以指定 into（输入框的名字）再试。"
                             % (after.get("name") or "未知控件", cur[:60]))
         return res
+
+    def _find_browser_exe(self, prefer="chrome"):
+        """找本机可用的浏览器 EXE：Chrome 优先，其次 Edge。"""
+        la = os.environ.get("LOCALAPPDATA", "")
+        cands = {
+            "chrome": [r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                       r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                       (os.path.join(la, r"Google\Chrome\Application\chrome.exe") if la else "")],
+            "edge": [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"],
+        }
+        order = ["chrome", "edge"] if prefer != "edge" else ["edge", "chrome"]
+        for name in order:
+            for path in cands.get(name) or []:
+                if path and os.path.exists(path):
+                    return name, path
+        return "", ""
+
+    def browser_open(self, params):
+        """用浏览器打开网址：一次调用完成，不用去点地址栏。"""
+        import urllib.parse
+        raw = str(params.get("url") or params.get("query") or "").strip()
+        if not raw:
+            return {"ok": False, "action": "browser_open", "error": "url 不能为空"}
+        low = raw.lower()
+        if low.startswith(("http://", "https://")):
+            url = raw
+        elif " " in raw or "." not in raw:
+            url = "https://www.bing.com/search?q=" + urllib.parse.quote(raw)
+        else:
+            url = "https://" + raw
+        prefer = str(params.get("browser") or "chrome").strip().lower()
+        before = set()
+        if self.os_name == "windows":
+            try:
+                before = set(w["hwnd"] for w in self._enum_windows())
+            except Exception:
+                before = set()
+        name, exe = ("", "")
+        if self.os_name == "windows":
+            name, exe = self._find_browser_exe(prefer)
+        try:
+            if exe:
+                subprocess.Popen([exe, url], close_fds=True)
+            elif self.os_name == "windows":
+                os.startfile(url)
+                name = "default"
+            else:
+                subprocess.Popen(["xdg-open", url])
+                name = "default"
+        except Exception as e:
+            return {"ok": False, "action": "browser_open", "error": "启动浏览器失败：" + str(e)[:200]}
+        host = urllib.parse.urlparse(url).hostname or ""
+        key = host.replace("www.", "").split(".")[0].lower() if host else ""
+        hwnd = 0
+        title = ""
+        loaded = False
+        deadline = time.time() + 8
+        while self.os_name == "windows" and time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                wins = self._enum_windows()
+            except Exception:
+                wins = []
+            pick = None
+            for w in wins:
+                t = (w.get("title") or "").lower()
+                if not any(k in t for k in ("chrome", "edge")):
+                    continue
+                if w["hwnd"] not in before:
+                    pick = w
+                    break
+                if key and key in t and "new tab" not in t:
+                    pick = w
+                    break
+            if pick:
+                hwnd = pick["hwnd"]
+                title = pick["title"]
+                if key and key in title.lower():
+                    loaded = True
+                    break
+        win = self._win_rect(hwnd) if hwnd else None
+        sid = "d_" + uuid.uuid4().hex[:12]
+        if win:
+            with self.lock:
+                self.sessions[sid] = {"created": time.time(), "app": "browser", "window": win}
+        extra = {"url": url, "browser": name or "浏览器", "window_title": title, "loaded": loaded}
+        if not hwnd:
+            extra["note"] = "已交给浏览器打开，但没等到窗口标题变化（页面可能还在加载）"
+        return self._result("browser_open", sid if win else "", self._shot(win) if win else None, extra, win=win)
 
     def attach(self, params):
         """接管一个已经在运行的窗口（不用自己 launch），返回 session 与可点控件。"""
@@ -1684,11 +1797,17 @@ class DesktopOps:
         if hwnd:
             after = self._uia_focused(hwnd)
             cur = str(after.get("value") or "")
-            extra.update({"focus": after.get("name") or "", "value_after": cur[:200]})
+            check = "unknown"
+            if after:
+                if text.strip() in cur or cur.strip().endswith(text.strip()):
+                    check = "ok"
+                elif cur:
+                    check = "mismatch"
+            extra.update({"focus": after.get("name") or "", "value_after": cur[:200], "check": check})
             res = self._result("desktop_type", sid, self._shot(win), extra, win=win)
-            if after and cur is not None and text and not (text.strip() in cur or cur.strip().endswith(text.strip())):
+            if check == "mismatch":
                 res["ok"] = False
-                res["error"] = ("文字可能没输入成功：焦点在「%s」，输入框内容是「%s」。"
+                res["error"] = ("文字没输入成功：焦点在「%s」，输入框内容是「%s」。"
                                 "先用 desktop_click_text 点准输入框，或改用 desktop_send。"
                                 % (after.get("name") or "未知控件", cur[:60]))
             return res
@@ -1758,7 +1877,7 @@ class DesktopOps:
                     "desktop_scroll": self.scroll, "desktop_double_click": self.double_click,
                     "desktop_key_combo": self.key_combo,
                     "desktop_attach": self.attach, "desktop_click_text": self.click_text,
-                    "desktop_send": self.send,
+                    "desktop_send": self.send, "browser_open": self.browser_open,
                     "desktop_solo": self.solo,
                 }.get(action)
                 if not fn:
