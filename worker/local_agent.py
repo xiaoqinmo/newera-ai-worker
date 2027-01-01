@@ -1675,6 +1675,8 @@ class LocalRun:
             messages.append({"role": "user", "content": self.message_for_ai or "请继续。"})
 
             final_content = ""
+            trunc_retries = 0
+            empty_retries = 0
             for turn in range(MAX_TURNS):
                 if self.stop_event.is_set():
                     return
@@ -1684,12 +1686,37 @@ class LocalRun:
                 content = str(data.get("content") or "")
                 reasoning = str(data.get("reasoning") or "")
                 tool_calls = data.get("tool_calls") or []
+                finish_reason = str(data.get("finish_reason") or "")
                 if reasoning:
                     self.reasoning_parts.append(reasoning)
                     for i in range(0, len(reasoning), 400):
                         self.emit({"type": "reasoning", "text": reasoning[i:i + 400]})
                 if not tool_calls:
-                    final_content = content.strip() or "已经处理完成。"
+                    stripped = content.strip()
+                    # 输出被长度限流截断（常常只输出了思考就断了）：让模型接着做，不能当作已完成
+                    if finish_reason == "length" and trunc_retries < 3:
+                        trunc_retries += 1
+                        self.emit({"type": "status", "text": "输出被截断，正在继续完成…"})
+                        messages.append({"role": "assistant", "content": stripped or "…"})
+                        messages.append({"role": "user", "content":
+                                         "（系统提示）你上一轮输出因长度限制被截断了，用户的任务还没有完成。"
+                                         "请直接接着完成任务：需要调用工具就立刻调用工具，"
+                                         "或者一次给出完整但简短的最终回复，不要再重复思考。"})
+                        continue
+                    # 只返回了思考、既没有正文也没有工具调用：重试一次要模型继续，不能假装“已经处理完成”
+                    if not stripped:
+                        if empty_retries < 1:
+                            empty_retries += 1
+                            self.emit({"type": "status", "text": "模型没有返回内容，正在重试…"})
+                            messages.append({"role": "assistant", "content": "…"})
+                            messages.append({"role": "user", "content":
+                                             "（系统提示）你上一轮只输出了思考，没有输出任何正文也没有调用工具，"
+                                             "用户的任务还没有完成。请直接继续：需要调用工具就调用工具，"
+                                             "不需要就给一两句简短的最终回复，不要留空。"})
+                            continue
+                        final_content = "模型这次没有返回有效内容（输出在思考阶段就中断了），任务还没有完成。请再发一次，或换一个模型重试。"
+                        break
+                    final_content = stripped
                     break
 
                 calls = []

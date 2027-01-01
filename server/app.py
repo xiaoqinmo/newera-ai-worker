@@ -2442,9 +2442,17 @@ async def api_local_runtime_llm(request: Request):
             messages, tools_list, _discard, model=model, max_tokens=max_tokens,
             thinking=thinking, reasoning_effort=effort, tool_choice="auto",
             show_reasoning=(thinking != "disabled"))
+        _fr = str(res.get("finish_reason") or "")
+        if _fr == "length" or (not (res.get("content") or "") and not (res.get("tool_calls") or [])):
+            # 记录异常结束（只出了思考/被长度截断），方便排查“明明没做完”的对话
+            print("[local-llm] cid=%s model=%s finish=%s content=%d reasoning=%d tools=%d" % (
+                str(body.get("cid") or "")[:12], model, _fr or "-",
+                len(res.get("content") or ""), len(res.get("reasoning") or ""),
+                len(res.get("tool_calls") or [])), flush=True)
         return {"ok": True, "content": res.get("content") or "",
                 "reasoning": res.get("reasoning") or "",
                 "tool_calls": res.get("tool_calls") or [],
+                "finish_reason": _fr,
                 "model": model}
     except asyncio.CancelledError:
         raise

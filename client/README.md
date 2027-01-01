@@ -1,5 +1,10 @@
 # 新启年 AI 本地电脑客户端 v2
 
+## 2.2.5 更新
+
+- 修复本地任务“没做完却显示‘已经处理完成。’”：本地引擎原来在模型只回思考（无正文、无工具调用）时直接兜底“已经处理完成。”。
+- 主站 `/api/local/runtime/llm` 增加返回 `finish_reason`，并在 `length` 或空回复时打印 `[local-llm]` 日志；`local_agent.py` 对 `length` 截断自动继续（最多 3 次），对空回复重试一次，仍为空则如实回复“模型这次没有返回有效内容…任务还没有完成”。
+
 ## 2.2.4 更新
 
 - 本地引擎补齐工具：`browser_verify`、`browser_swipe`、`desktop_key`、`view_image`、`list_uploads`、`read_upload`、`view_upload_image`、`extract_upload`、`ask_user`、`design_guide`、`create_docx`、`create_pptx`、`create_xlsx`（内置 python-docx/python-pptx/XlsxWriter/lxml），并按用户要求**不加** `read_all_files`、`publish_file`。
