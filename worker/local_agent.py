@@ -416,7 +416,10 @@ def _safe_member(rel):
 
 
 def _extract_dir_for(name):
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(name or ""))[:80] or "upload"
+    import hashlib
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(name or ""))[:60] or "upload"
+    # 中文文件名会被替换成下划线，加一段哈希避免不同压缩包解压到同一个目录
+    safe += "-" + hashlib.md5(str(name or "").encode("utf-8")).hexdigest()[:8]
     return os.path.join(_attach_dir(), "_extracted", safe)
 
 
