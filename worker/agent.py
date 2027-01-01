@@ -1594,7 +1594,13 @@ class DesktopOps:
                              "taskbar_hidden": info.get("taskbar_hidden", 0)}, win=win)
 
     def launch(self, params):
+        """启动应用：默认后台（最小化、不抢焦点）；foreground=true 才切到前台。"""
         app = str(params.get("app") or "").strip().lower()
+        path = str(params.get("path") or "").strip()
+        args_str = str(params.get("args") or "").strip()
+        cwd = str(params.get("cwd") or "").strip() or tempfile.gettempdir()
+        fg_raw = str(params.get("mode") or "").strip().lower()
+        foreground = bool(params.get("foreground")) or fg_raw in ("foreground", "front", "fg", "前台")
         if self.os_name == "windows":
             mapping = {
                 "calculator": ["calc.exe"], "calc": ["calc.exe"],
@@ -1602,6 +1608,7 @@ class DesktopOps:
                 "files": ["explorer.exe"], "explorer": ["explorer.exe"],
                 "paint": ["mspaint.exe"], "writer": ["wordpad.exe"],
                 "chrome": ["chrome.exe"],
+                "edge": ["msedge.exe"], "msedge": ["msedge.exe"],
             }
         else:
             mapping = {
@@ -1611,32 +1618,81 @@ class DesktopOps:
                 "writer": ["libreoffice", "--writer"],
                 "chrome": ["google-chrome", "--start-maximized"],
             }
-        if app not in mapping:
-            return {"ok": False, "error": "不支持的应用，可用：" + "、".join(sorted(set(mapping))), "sessions": self.count()}
+        cmd = None
+        if path and os.path.exists(path):
+            cmd = [path]
+        elif app in mapping:
+            cmd = list(mapping[app])
+        elif self.os_name == "windows" and app.endswith(".exe") and os.path.exists(app):
+            cmd = [app]
+        else:
+            return {"ok": False, "error": "不支持的应用，可用：" + "、".join(sorted(set(mapping)))
+                    + "；也可以传 path 指定 EXE 的完整路径", "sessions": self.count()}
+        if args_str:
+            try:
+                import shlex
+                cmd += [a.strip('"') for a in shlex.split(args_str, posix=False)]
+            except Exception:
+                cmd += args_str.split()
         env = dict(os.environ)
         if self.os_name != "windows":
             env.setdefault("DISPLAY", os.environ.get("DISPLAY", ":99"))
+        popen_kw = dict(env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        cwd=cwd if os.path.isdir(cwd) else tempfile.gettempdir())
+        if self.os_name == "windows" and not foreground:
+            # 后台启动：窗口最小化出现，不激活、不抢焦点
+            try:
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 7          # SW_SHOWMINNOACTIVE
+                popen_kw["startupinfo"] = si
+            except Exception:
+                pass
         try:
-            p = subprocess.Popen(mapping[app], env=env, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, cwd=tempfile.gettempdir())
+            p = subprocess.Popen(cmd, **popen_kw)
         except Exception as e:
             return {"ok": False, "error": "应用启动失败：%s" % str(e)[:200], "sessions": self.count()}
         time.sleep(float(params.get("wait") or 2.5))
-        titles = self._windows()
         win = None
-        for t in titles:
-            if self._title_matches(app, t):
-                self._focus(t)
-                time.sleep(0.45)
+        key = app or os.path.splitext(os.path.basename(path))[0].lower()
+        if self.os_name == "windows":
+            hwnd = 0
+            deadline = time.time() + 3
+            while time.time() < deadline and not hwnd:
+                for w in self._enum_windows():
+                    t = (w.get("title") or "")
+                    if self._title_matches(key, t) or (key and key in t.lower()):
+                        hwnd = w["hwnd"]
+                        break
+                if not hwnd:
+                    time.sleep(0.4)
+            if hwnd:
+                if foreground:
+                    self._front(hwnd)
+                    time.sleep(0.3)
+                else:
+                    try:
+                        U, _ = self._w32()
+                        U.ShowWindow(hwnd, 7)   # 再确保一次最小化、不激活
+                    except Exception:
+                        pass
+                win = self._win_rect(hwnd)
+        else:
+            titles = self._windows()
+            for t in titles:
+                if self._title_matches(key, t):
+                    self._focus(t)
+                    time.sleep(0.45)
+                    win = self._active_window()
+                    break
+            if win is None:
                 win = self._active_window()
-                break
-        if win is None:
-            win = self._active_window()
         sid = "d_" + uuid.uuid4().hex[:12]
         with self.lock:
-            self.sessions[sid] = {"created": time.time(), "app": app, "window": win}
-        shot = self._shot(win)
-        return self._result("desktop_launch", sid, shot, {"app": app, "pid": p.pid}, win=win)
+            self.sessions[sid] = {"created": time.time(), "app": key, "window": win}
+        shot = self._shot(win) if (win and foreground) else None
+        return self._result("desktop_launch", sid, shot,
+                            {"app": key, "pid": p.pid, "foreground": bool(foreground)}, win=win)
 
     def screenshot(self, params):
         sid = params.get("session_id")

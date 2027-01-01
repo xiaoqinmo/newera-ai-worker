@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 
 BRIDGE = {}
@@ -447,6 +448,110 @@ def _crop_data_url(b64, cx, cy, cw=900, ch=520, max_width=900):
         return _image_data_url(b64, max_width)
 
 
+# ------------------------------------------------------------------ 后台浏览器工具（无头，不弹窗口、不打扰用户）
+_BROWSER_TOOLS = {
+    "browser_navigate", "browser_screenshot", "browser_info", "browser_click",
+    "browser_type", "browser_press", "browser_scroll", "browser_back",
+    "browser_close", "browser_hover", "browser_drag", "browser_select", "browser_wait",
+}
+
+
+def _norm_browser_url(raw):
+    u = str(raw or "").strip()
+    if not u:
+        return ""
+    low = u.lower()
+    if low.startswith(("http://", "https://")):
+        return u
+    if " " in u or "." not in u:
+        return "https://www.bing.com/search?q=" + urllib.parse.quote(u)
+    return "https://" + u
+
+
+def _tool_browser(cid, name, args):
+    params = dict(args or {})
+    act = name[len("browser_"):] if name.startswith("browser_") else name
+    for k in ("session_id", "selector", "text", "key", "url", "label", "value",
+              "full_page", "mobile", "submit"):
+        if k in params and params[k] in (None, ""):
+            params.pop(k, None)
+    if act == "navigate":
+        url = _norm_browser_url(params.get("url") or "")
+        if not url:
+            raise ValueError("url 不能为空")
+        params["url"] = url
+    timeout = 180 if act == "navigate" else 90
+    res = _submit(name, params, timeout=timeout)
+    res = res if isinstance(res, dict) else {"ok": False, "error": "浏览器没有返回结果"}
+    ok = bool(res.get("ok"))
+    page = res.get("page") or {}
+    shot_b64 = res.get("screenshot_b64") or ""
+    shot_url = ""
+    if shot_b64:
+        shot_url = _save_shot_b64(cid, shot_b64)
+    sid = str(res.get("session_id") or params.get("session_id") or "")
+    if not ok:
+        out = str(res.get("error") or "浏览器操作失败")[:1200]
+        return {"ok": False, "summary": out.splitlines()[0][:120], "output": out, "llm": out,
+                "elapsed": res.get("elapsed", 0)}
+    if act == "close":
+        out = "后台浏览器会话已关闭"
+        return {"ok": True, "summary": out, "output": out, "llm": out, "elapsed": res.get("elapsed", 0)}
+    lines = []
+    if act == "info":
+        el = res.get("element")
+        if isinstance(el, dict):
+            lines.append("元素信息：selector=%s  tag=%s  visible=%s  文字=%s"
+                         % (el.get("selector") or params.get("selector") or "",
+                            el.get("tag") or "", el.get("visible"),
+                            (el.get("text_content") or el.get("text") or "")[:80]))
+        els = res.get("elements")
+        if isinstance(els, list) and els:
+            lines.append("页面「%s」可交互元素（%d 个）：" % (page.get("title") or "", len(els)))
+            for i, e in enumerate(els[:24], 1):
+                sel = str(e.get("selector") or "")
+                lab = str(e.get("text") or e.get("placeholder") or e.get("aria") or "").replace("\n", " ").strip()[:30]
+                lines.append("%d. %s  [%s] %s" % (i, sel, e.get("tag") or "", lab))
+        if res.get("hint"):
+            lines.append(str(res.get("hint")))
+    else:
+        lines.append("页面：%s" % (page.get("title") or "（无标题）"))
+        if page.get("url"):
+            lines.append("网址：%s" % page.get("url"))
+        text = str(page.get("text") or "").strip()
+        if text:
+            lines.append("正文：\n" + text[:1800])
+        links = page.get("links") or []
+        if links:
+            ls = []
+            for l in links[:12]:
+                if isinstance(l, dict) and l.get("text"):
+                    ls.append("%s -> %s" % (str(l.get("text"))[:50], str(l.get("href"))[:150]))
+            if ls:
+                lines.append("链接：\n" + "\n".join(ls))
+        if res.get("hint"):
+            lines.append(str(res.get("hint")))
+    if sid:
+        lines.append("session_id=%s（后续 browser_* 操作带上它）" % sid)
+    if shot_b64:
+        sz = _img_size(shot_b64)
+        if sz:
+            lines.append("画面 %dx%d（后台浏览器视口截图，坐标可直接照图填）" % sz)
+    out = "\n".join(lines)
+    if len(out) > 6000:
+        out = out[:6000] + "…"
+    rr = {"ok": True, "summary": (out.splitlines()[0][:120] if out else "已完成"),
+          "output": out, "llm": out, "elapsed": res.get("elapsed", 0)}
+    if shot_url:
+        rr["screenshot_url"] = shot_url
+        rr["screenshots"] = [shot_url]
+    if shot_b64:
+        du = _image_data_url(shot_b64, IMAGE_MAX_WIDTH_DESKTOP)
+        if du:
+            rr["images_b64"] = [du]
+    return rr
+
+
 def _tool_desktop(project, cid, name, args):
     params = dict(args or {})
     for k in ("session_id", "scope", "crop", "trim", "title", "hwnd", "text", "off", "index", "combo"):
@@ -477,7 +582,9 @@ def _tool_desktop(project, cid, name, args):
     if name == "desktop_windows" and isinstance(res.get("windows"), list):
         out = "\n".join(str(x) for x in res.get("windows")[:40]) or "当前没有可见窗口"
     elif name == "desktop_launch" and ok:
-        out = "已启动 %s（session_id=%s）" % (args.get("app") or args.get("path") or "", res.get("session_id") or "")
+        _fg = bool(res.get("foreground"))
+        out = ("已在前台打开 %s（session_id=%s）" if _fg else "已在后台启动 %s（窗口最小化、不抢焦点，不打扰用户；session_id=%s）") % (
+            args.get("app") or args.get("path") or "", res.get("session_id") or "")
     elif name == "desktop_screenshot" and ok:
         out = "截图已完成，画面已交给用户查看，同时你也可以直接看到这张图"
         if res.get("screenshot_error"):
@@ -570,6 +677,8 @@ def _execute_tool(cid, project, name, args, stop_event):
         return _tool_delete_file(project, args)
     if name == "upload_file":
         return _tool_upload_file(project, cid, args)
+    if name in _BROWSER_TOOLS:
+        return _tool_browser(cid, name, args)
     if name in _DESKTOP_TOOLS:
         return _tool_desktop(project, cid, name, args)
     if name == "wait":
@@ -628,11 +737,62 @@ TOOL_DEFS = [
          "title": _p("窗口标题（可只写一部分）"), "hwnd": _p("窗口句柄", "integer"),
          "scope": _p("window / all / screen"), "solo": _p("截图前先只显示这个窗口", "boolean"),
          "crop": _p("裁剪区域 [x,y,w,h]"), "trim": _p("是否裁剪纯色边框", "boolean")}),
+    _fn("browser_navigate",
+        "后台浏览器打开网址（无头浏览器，不弹窗口、不抢鼠标，不打扰用户）。返回页面标题、正文、链接和截图，"
+        "返回的 session_id 后面所有 browser_* 都要带上。url 传完整网址或域名都行（例 https://www.bilibili.com / bilibili.com），"
+        "不是网址的词会自动用必应搜索。用户说“打开/看看某个网页”“上网搜一下”“查一下网站上的信息”第一步就用它；"
+        "不要用 desktop_* 去操控浏览器窗口，也不要 terminal 用 curl 当浏览器。同一任务复用同一个 session_id。",
+        {"url": _p("要打开的网址或搜索词"),
+         "full_page": _p("true=整页长截图，默认 false 只看当前视口", "boolean"),
+         "mobile": _p("true=手机视口 390x844", "boolean"),
+         "session_id": _p("复用已打开的会话时填它；首次留空")},
+        ["url"]),
+    _fn("browser_screenshot", "给后台浏览器当前页面重新截图（截图会展示给用户，你也能直接看到）。",
+        {"session_id": _p("浏览器会话 ID"), "full_page": _p("整页长截图", "boolean")}, ["session_id"]),
+    _fn("browser_info",
+        "看后台页面上的真实可交互元素：不传 selector/text 返回全部可交互元素的 selector 和文字；"
+        "传了返回该元素是否可见和位置。点/输入前不确定就用它拿真实选择器，不要猜。",
+        {"session_id": _p("浏览器会话 ID"), "selector": _p("CSS 选择器"),
+         "text": _p("按可见文字找"), "timeout": _p("等待毫秒，默认 6000", "number")}, ["session_id"]),
+    _fn("browser_click",
+        "在后台页面点击按钮/链接。优先用 text（可见文字，最稳），其次 selector（来自 browser_info），最后才是 x/y 坐标。"
+        "点击后返回新页面状态和截图。",
+        {"session_id": _p("浏览器会话 ID"), "text": _p("可见文字，如「登录」「搜索」"),
+         "selector": _p("CSS 选择器"), "x": _p("视口 x", "number"), "y": _p("视口 y", "number"),
+         "timeout": _p("等待毫秒，默认 6000", "number")}, ["session_id"]),
+    _fn("browser_type",
+        "往后台页面的输入框填文字（搜索框、登录框、表单）。selector 指定输入框（来自 browser_info），不填就填到当前焦点。"
+        "submit=true 填完回车提交。",
+        {"session_id": _p("浏览器会话 ID"), "text": _p("要输入的文字"),
+         "selector": _p("输入框 CSS 选择器"), "submit": _p("填完回车", "boolean")}, ["session_id", "text"]),
+    _fn("browser_press", "在后台页面按一个键，例如 Enter、Escape、Tab、PageDown。",
+        {"session_id": _p("浏览器会话 ID"), "key": _p("键名")}, ["session_id", "key"]),
+    _fn("browser_scroll", "后台页面上下滚动，dy 正数向下、负数向上，默认 600。",
+        {"session_id": _p("浏览器会话 ID"), "dy": _p("滚动像素", "number")}, ["session_id"]),
+    _fn("browser_back", "后台浏览器后退一页。", {"session_id": _p("浏览器会话 ID")}, ["session_id"]),
+    _fn("browser_close", "关掉后台浏览器会话，释放资源（任务结束时调用）。",
+        {"session_id": _p("浏览器会话 ID")}, ["session_id"]),
+    _fn("browser_hover", "鼠标悬停到元素上展开菜单/提示（selector 或 text 指定）。",
+        {"session_id": _p("浏览器会话 ID"), "selector": _p("CSS 选择器"), "text": _p("可见文字"),
+         "timeout": _p("等待毫秒", "number")}, ["session_id"]),
+    _fn("browser_drag", "拖动/滑动滑块、轮播图。起点 selector/text 或 x/y，终点 to_selector/to_text 或 to_x/to_y。",
+        {"session_id": _p("浏览器会话 ID"), "selector": _p("起点选择器"), "text": _p("起点文字"),
+         "x": _p("起点 x", "number"), "y": _p("起点 y", "number"),
+         "to_selector": _p("终点选择器"), "to_text": _p("终点文字"),
+         "to_x": _p("终点 x", "number"), "to_y": _p("终点 y", "number"),
+         "steps": _p("分几步", "number")}, ["session_id"]),
+    _fn("browser_select", "原生下拉框选一项：selector 指向 select，按 label / value / index 选。",
+        {"session_id": _p("浏览器会话 ID"), "selector": _p("select 的 CSS 选择器"),
+         "label": _p("显示文本"), "value": _p("option 的值"), "index": _p("第几项，从 0 开始", "number")},
+        ["session_id", "selector"]),
+    _fn("browser_wait", "等页面：等 selector 元素出现 / 等 text 文字出现 / 纯等 seconds 秒。",
+        {"session_id": _p("浏览器会话 ID"), "selector": _p("等这个元素"), "text": _p("等这段文字"),
+         "seconds": _p("等几秒", "number"), "timeout": _p("最长毫秒，默认 15000", "number")}, ["session_id"]),
     _fn("browser_open",
-        "用本机浏览器打开网址（Chrome 优先，没有就用 Edge / 默认浏览器），一次调用就完成，并返回窗口标题和截图。"
-        "url 可以传完整网址（如 https://www.bilibili.com）或域名（如 bilibili.com）；"
-        "传的不是网址（带空格或没有点）会自动用必应搜索。"
-        "凡是“打开浏览器访问某网站 / 用浏览器打开某某 / 搜一下什么”都用这个，"
+        "【前台可见】在桌面上用看得见的浏览器窗口打开网址（Chrome 优先，其次 Edge/默认浏览器），一次调用完成，"
+        "返回窗口标题和截图。只在用户明确要在桌面上看到浏览器窗口时才用（例如“在桌面打开给我看”"
+        "“操控我桌面上的谷歌浏览器访问某网站”）；一般的打开网页/查资料用后台的 browser_navigate。"
+        "url 可以传完整网址或域名，不是网址的词会自动用必应搜索。"
         "不要去点浏览器地址栏、不要按 Ctrl+L 输入网址，也不要用终端查浏览器历史或进程来确认。",
         {"url": _p("要打开的网址或搜索词"),
          "browser": _p("chrome / edge，默认 chrome"),
@@ -679,9 +839,11 @@ TOOL_DEFS = [
         {"session_id": _p("应用会话 ID"), "title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer"),
          "off": _p("传 true 表示恢复桌面", "boolean")}),
     _fn("desktop_launch",
-        "在本机启动一个应用（如 notepad、explorer、calc、msedge），也可传 path 启动任意 EXE；返回 session_id。",
+        "在本机启动一个应用（如 notepad、explorer、calc、msedge、chrome），也可传 path 启动任意 EXE。"
+        "默认后台启动：窗口最小化、不抢焦点、不打扰用户；只有用户明确要看到界面时才传 foreground=true。返回 session_id。",
         {"app": _p("应用名"), "path": _p("EXE 完整路径"), "args": _p("启动参数（可选）"),
-         "cwd": _p("启动目录（可选）")}),
+         "cwd": _p("启动目录（可选）"),
+         "foreground": _p("是否前台显示：默认 false（后台最小化启动）", "boolean")}),
     _fn("desktop_focus", "把窗口切到前台（按标题或句柄）。",
         {"title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer"),
          "session_id": _p("应用会话 ID")}),
@@ -717,12 +879,14 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "- 终端默认是 Windows PowerShell；只有需要 bash 语法时才传 shell=\"bash\"（Git Bash 可用）。\n"
                  "- 设置桌面壁纸、修改注册表、下载/生成图片、启动程序等可以直接用 terminal_exec 执行 PowerShell，"
                  "不需要桌面键鼠工具。\n"
-                 "- 打开网页一律用 browser_open（url 传网址，如 https://www.bilibili.com 或 bilibili.com；"
-                 "不是网址的词会自动必应搜索）。它一次调用就打开完并把窗口标题和截图返回来：\n"
-                 "  · 不要 desktop_attach 浏览器窗口，不要去点地址栏或按 Ctrl+L 输网址；\n"
-                 "  · 也不要用终端去查浏览器历史、进程、DNS、netstat 来“确认打开了没有”；\n"
-                 "  · 只有在页面里面要点击/输入/滚动（登录、播放、填表）时，才用 desktop_* 操作那个浏览器窗口。\n"
-                 "- 要操作图形界面（点按钮、输入、看界面）就用 desktop_* 工具，不要为了点一个按钮去写 PowerShell 脚本、"
+                 "- 网页相关的操作用后台浏览器 browser_*（无头浏览器，不弹窗口、不抢焦点，不打扰用户，和工具机同一套）：\n"
+                 "  · 打开网页 / 上网搜索 / 看网站内容：browser_navigate(url=...)，支持完整网址或域名，不是网址的词自动必应搜索；"
+                 "返回 session_id 后，browser_click / browser_type / browser_info / browser_scroll / browser_screenshot 都带上它；\n"
+                 "  · 用户说“用浏览器打开某网站 / 搜一下 / 看看这个网页”，默认就用后台 browser_*，不要用 desktop_* 去操控浏览器窗口，"
+                 "也不要用终端查浏览器历史/进程/DNS 来确认；\n"
+                 "  · 只有用户明确要在桌面上看到浏览器窗口（“在桌面打开给我看”“操控我桌面上的谷歌浏览器”）时才用 browser_open；\n"
+                 "- 桌面操控 desktop_* 是前台操作（会切窗口、动鼠标）：只在用户明确要操控他桌面上的窗口/软件时用，"
+                 "不要为了点一个按钮去写 PowerShell 脚本、"
                  "也不要用 SendKeys/UIAutomation 脚本代替：\n"
                  "  · 用户自己已经在跑的软件：先 desktop_attach（title 写窗口标题的一部分）拿到 session_id 和控件清单；\n"
                  "  · 点按钮优先 desktop_click_text（text 写按钮上的字），失败再按截图上的坐标 desktop_click；\n"
@@ -730,7 +894,9 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "    不要“点一下-输入-再点一下-再输入”地反复试；\n"
                  "  · desktop_click / desktop_type / desktop_send 的返回里会写“焦点在哪个控件”“输入框当前内容”，\n"
                  "    看到内容正确就说明成功了，立刻做下一步，不要重复点同一个地方；\n"
-                 "  · 看到【未确认】或“文字没进到输入框”时不要反复重试同一招：是打开网址就用 browser_open；\n"
+                 "  · 看到【未确认】或“文字没进到输入框”时不要反复重试同一招：是打开网页就改用后台 browser_navigate"
+                 "（或要可见窗口时 browser_open）；\n"
+                 "  · desktop_launch 启动应用默认后台（最小化、不抢焦点）；只有用户明确要看到界面才传 foreground=true；\n"
                  "  · 每次 desktop_* 都会把这一步的窗口截图直接给你看（返回里会写画面尺寸），照着图判断下一步，\n"
                  "    别反复空截图；\n"
                  "  · 要给用户只看一个窗口时用 desktop_solo（其它窗口和任务栏都会藏起来），结束时 desktop_solo off=true 还原。\n"

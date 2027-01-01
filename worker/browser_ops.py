@@ -391,6 +391,26 @@ def _clean_url(url: str) -> str:
 _PW = None
 
 
+def _win_browser_exes():
+    """Windows 上系统已装的 Chrome / Edge 可执行文件（按优先顺序）。"""
+    out = []
+    if os.name != "nt":
+        return out
+    bases = [os.environ.get("ProgramFiles", r"C:\Program Files"),
+             os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+             os.environ.get("LOCALAPPDATA", "")]
+    rels = [r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe"]
+    for b in bases:
+        if not b:
+            continue
+        for r in rels:
+            p = os.path.join(b, r)
+            if os.path.exists(p) and p not in out:
+                out.append(p)
+    return out
+
+
 def shared_playwright():
     """整个工具机共用一个 Playwright 实例。
 
@@ -493,6 +513,12 @@ class BrowserOps:
             attempts.append({"executable_path": exe, "headless": headless})
             if not headless:
                 attempts.append({"executable_path": exe, "headless": True})
+        # Windows 本地电脑：没有装 playwright 浏览器包，用系统自带的 Edge / Chrome
+        if os.name == "nt":
+            if channel != "msedge":
+                attempts.append({"channel": "msedge", "headless": headless})
+            for exe in _win_browser_exes():
+                attempts.append({"executable_path": exe, "headless": headless})
 
         seen = set()
         last = None
@@ -593,8 +619,6 @@ class BrowserOps:
             page.wait_for_timeout(200)
         except Exception:
             pass
-        if with_shot:
-            self._wait_assets(page)
         info = {}
         try:
             info = page.evaluate(SNAPSHOT_JS) or {}
@@ -603,22 +627,12 @@ class BrowserOps:
                 info = {"title": page.title(), "url": page.url, "text": "", "links": []}
             except Exception:
                 info = {"title": "", "url": "", "text": "", "links": []}
-        dims = {}
-        try:
-            dims = page.evaluate(
-                """() => ({iw: window.innerWidth || 0,
-                           sw: Math.max(document.documentElement ? document.documentElement.scrollWidth : 0,
-                                        document.body ? document.body.scrollWidth : 0)})""") or {}
-        except Exception:
-            dims = {}
         data = {
             "title": (info.get("title") or "")[:300],
             "url": (info.get("url") or "")[:2000],
             "text": (info.get("text") or "")[:MAX_TEXT],
             "links": (info.get("links") or [])[:MAX_LINKS],
             "full_page": bool(full_page),
-            "inner_width": int(dims.get("iw") or 0),
-            "scroll_width": int(dims.get("sw") or 0),
         }
         shot = None
         if with_shot:
@@ -639,25 +653,6 @@ class BrowserOps:
         except Exception:
             pass
 
-    def _wait_assets(self, page, timeout_ms=4500):
-        """截图前等网络空闲并确保页面里的图片已加载完，避免远程头像/图片截成空白。"""
-        try:
-            page.wait_for_load_state("networkidle", timeout=min(int(timeout_ms), 5000))
-        except Exception:
-            pass
-        try:
-            page.evaluate(
-                """(ms) => Promise.all(Array.from(document.images).map(img => {
-                    if (img.complete) return Promise.resolve();
-                    return new Promise(res => {
-                        img.addEventListener('load', res, {once: true});
-                        img.addEventListener('error', res, {once: true});
-                        setTimeout(res, ms);
-                    });
-                }))""", int(timeout_ms))
-        except Exception:
-            pass
-
     # ---------- actions ----------
     def navigate(self, params):
         url = _clean_url(params.get("url"))
@@ -667,13 +662,8 @@ class BrowserOps:
         _reused = False
         if session_id:
             s = self._get(session_id)
-            if want_mobile and not bool(s.get("mobile")):
-                # 明确要求手机视口时，不能拿旧的桌面 session 来用
-                session_id = None
-                s = None
-            else:
-                page = s["page"]
-        if not session_id:
+            page = s["page"]
+        else:
             _same = [(sid, sess) for sid, sess in self._sessions.items()
                      if bool(sess.get("mobile")) == want_mobile]
             if _same:

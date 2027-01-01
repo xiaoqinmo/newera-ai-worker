@@ -527,6 +527,8 @@ def job_loop():
                 out = tops.run(params)
             elif action.startswith("desktop_") or action == "browser_open":
                 out = dops.run(action, params)
+            elif action.startswith("browser_"):
+                out = bops.run(action[len("browser_"):], params)
             elif action == "validate_preview":
                 out = validate_op.run({"dir": pops.dir_for(params.get("cid") or ""),
                                        "manifest": params.get("manifest") or []})
