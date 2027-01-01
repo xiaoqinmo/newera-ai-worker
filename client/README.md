@@ -1,0 +1,37 @@
+# 新启年 AI 本地电脑客户端 v2
+
+## 这一版是什么
+
+- 客户端主界面直接内嵌新版网页版 `/chat` 聊天界面：`index.html`、`app.js`、样式、图标、xterm 等全部从安装目录 `ui\` 本地读取（经 WebView2 `WebResourceRequested` 拦截 `/chat` 与 `/static/*`），启动不等待远程页面；API、SSE、WebSocket、SSO 仍直连 `https://ai.newera2625.top`，所以网页版和客户端的登录态、会话、消息记录是同一份。
+- 登录：首次启动进入聊天界面后自动跳转新启年 SSO；登录完成回到 `/chat` 后，客户端自动申请设备码、用当前登录态完成绑定，把本机加入账号的「本地电脑」列表；也可以继续用旧的已绑定令牌直接上线。
+- 环境选择沿用网页版界面：新建任务时可选云电脑或本地电脑。选本地电脑的消息由客户端本机内置引擎直接执行，模型请求走主站模型网关，工具调用不再经主站逐个转发。
+- 本地 Agent：`worker\local_worker.py` 新增 `/agent/run`、`/agent/stop`，`worker\local_agent.py` 在客户端进程内跑模型→工具循环；事件通过 `/api/local/runtime/event` 同步回主站，所以网页端也能实时看到思考、工具卡片、截图与最终回复。
+- 本机工具：`terminal_exec`（默认 PowerShell，可切 Git Bash/cmd）、`write_file/read_file/edit_file/list_files/search_files/delete_file`、`desktop_launch/desktop_screenshot/desktop_click/desktop_double_click/desktop_type/desktop_key_combo/desktop_scroll/desktop_drag/desktop_windows/desktop_focus`、`wait`、`upload_file`。
+- 项目目录：`C:\NewEraAI\projects\<对话ID>`，每个对话独立目录；附件在 `C:\NewEraAI\attach`；临时产物在 `C:\NewEraAI\build`、截图在 `C:\NewEraAI\shot`。提示词按本地 Windows 改写，明确不是云电脑、不出现 `C:\workspace\neswork` 云端路径。
+- 托盘与自启：安装器按选项创建桌面/开始菜单快捷方式、写入 `HKCU\...\Run` 并带 `--minimized` 开机最小化到托盘；关闭主窗口默认隐藏到托盘。
+- 安装器：安装前尝试结束旧版 `NewEraAI.exe` 进程树；沿用之前的自定义安装界面（选路径、选项、进度、完成启动）。
+
+## 主站服务端改动（已部署到线上）
+
+- `agents_sdk_engine.py`：`run_work_agent` 识别 `win-loc-*` 设备后转入本地直跑分支，不再走云端工作区与工具转发。
+- `local_runtime_server.py`：监听客户端回传事件、转给原有 `emit`/LiveRecorder，结束后保存助手消息并 `done`；取消时通知客户端 `/agent/stop`。
+- `app.py`：新增设备令牌鉴权接口
+  - `POST /api/local/runtime/llm`：代理模型推理（返回 content / reasoning / tool_calls）；
+  - `POST /api/local/runtime/event`：客户端事件回传；
+  - `POST /api/local/runtime/shot`：截图入库并返回 `/shots/...`；
+  - `POST /api/local/runtime/deliver`：交付文件登记为对话上传并返回下载地址。
+- `agent_engine.py`：本地任务的上传附件提示改为本地 `C:\NewEraAI\attach` 与当前对话目录，不再写云端路径。
+
+## 构建方式（本机 Linux 交叉编译，无需 Windows 编译机）
+
+```bash
+export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH"
+dotnet publish client/src/NewEraAI/NewEraAI.csproj -c Release -r win-x64 --self-contained true -o client/build/v2_local
+# 把 NewEraAI.exe 放进 client/build/payload/app，并重新打 payload.zip（包含 app、ui、worker、python、git）
+dotnet publish client/src/NewEraSetup/NewEraSetup.csproj -c Release -r win-x64 --self-contained true -o client/build/setup_out
+```
+
+## 验证情况
+
+- 已实测：线上 `/api/local/runtime/llm` 代理返回正常；事件接口鉴权与路由正常；本地 Agent 循环用模拟模型跑通 write_file → edit_file → 最终回复与事件序列，项目目录隔离正确；Windows 编译机上已验证新版 worker 的 `/health`、PowerShell 与 Git Bash 终端及 `C:\NewEraAI\projects\...` 目录。
+- 未在真机完整走完：最终 GUI 的 WebView2 本地资源拦截、SSO 登录后自动绑定、本地任务端到端（含壁纸/记事本）与安装器界面回归。最终打包已按你的要求改为在本机 Linux 完成，未再连接 Windows 编译环境。建议安装后先确认登录后设备是否上线，再新建本地任务发一句“在桌面上放一个蓝色壁纸”验证。

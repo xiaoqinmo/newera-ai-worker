@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""本地电脑内置 Agent 引擎（新启年 AI Windows 客户端）。
+
+设计要点：
+- 选了“本地电脑”的任务，由客户端进程内的本模块直接跑完整的模型→工具→模型循环；
+- 文件读写、PowerShell/Git Bash 终端、真实桌面操作都在本机进程内直接执行，不再由主站
+  把每个工具调用经 API/WSS 隧道转一圈；
+- 只有模型推理请求经主站模型网关（/api/local/runtime/llm），事件与最终结果同步回主站，
+  保证网页版和客户端聊天记录一致；
+- 每个对话使用独立项目目录：C:\\NewEraAI\\projects\\<conversation_id>。
+"""
+import base64
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+BRIDGE = {}
+RUNS = {}
+RUNS_LOCK = threading.RLock()
+MAX_TURNS = 60
+MAX_LLM_OUTPUT = 12000
+
+
+def init(bridge):
+    BRIDGE.clear()
+    BRIDGE.update(bridge or {})
+
+
+def _server():
+    return str(BRIDGE.get("server") or "").rstrip("/")
+
+
+def _token():
+    return str(BRIDGE.get("token") or "")
+
+
+def _dirs():
+    return BRIDGE.get("dirs") or {}
+
+
+def _safe_cid(cid):
+    s = re.sub(r"[^A-Za-z0-9._-]", "-", str(cid or "task")).strip("-.")
+    return (s or "task")[:80]
+
+
+def project_dir(cid):
+    root = _dirs().get("projects") or os.path.join(_dirs().get("root") or ".", "projects")
+    d = os.path.join(root, _safe_cid(cid))
+    os.makedirs(d, exist_ok=True)
+    return os.path.abspath(d)
+
+
+def _http_json(url, payload, headers=None, timeout=180):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json; charset=utf-8")
+    req.add_header("User-Agent", "NewEraAI-LocalEngine/2.0")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8", "replace")
+        try:
+            return r.status, json.loads(raw)
+        except Exception:
+            return r.status, {"ok": False, "error": raw[:300]}
+
+
+def _post_event(cid, run_id, ev):
+    """把事件同步回主站（用于网页端实时显示和聊天记录落库）。"""
+    srv = _server()
+    if not srv or not _token():
+        return
+    body = {"cid": cid, "run_id": run_id, "event": ev}
+    for attempt in range(2):
+        try:
+            _http_json(srv + "/api/local/runtime/event", body,
+                       {"X-Local-Token": _token()}, timeout=15)
+            return
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3)
+
+
+def _llm_call(cid, messages, tools, model, thinking, effort, stop_event):
+    srv = _server()
+    payload = {
+        "cid": cid, "messages": messages, "tools": tools,
+        "model": model or "", "thinking": thinking or "adaptive",
+        "effort": effort, "max_tokens": 16384,
+    }
+    for attempt in range(2):
+        if stop_event.is_set():
+            return None
+        try:
+            status, data = _http_json(srv + "/api/local/runtime/llm", payload,
+                                      {"X-Local-Token": _token()}, timeout=420)
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+            err = (data or {}).get("error") if isinstance(data, dict) else ""
+            if attempt == 0 and any(x in str(err).lower() for x in ("超时", "timeout", "繁忙", "502", "503")):
+                time.sleep(2)
+                continue
+            raise RuntimeError(err or ("模型请求失败（HTTP %s）" % status))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            raise RuntimeError("模型请求失败：%s" % (detail or ("HTTP %d" % e.code)))
+        except Exception as e:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise RuntimeError(str(e)[:300] or "模型请求失败")
+    raise RuntimeError("模型请求失败")
+
+
+# ------------------------------------------------------------------ 路径与文件工具
+def _resolve_path(project, filename, allow_abs=True):
+    raw = str(filename or "").strip().strip('"')
+    if not raw:
+        raise ValueError("路径不能为空")
+    if os.path.isabs(raw) or re.match(r"^[A-Za-z]:[\\/]", raw):
+        if not allow_abs:
+            raise ValueError("只允许使用项目目录内的相对路径")
+        return os.path.abspath(raw)
+    # Git Bash 风格 /c/... 转 Windows 路径
+    m = re.match(r"^/([A-Za-z])(/.*)?$", raw)
+    if m and os.name == "nt":
+        raw = m.group(1).upper() + ":" + (m.group(2) or "/").replace("/", "\\")
+        return os.path.abspath(raw)
+    full = os.path.abspath(os.path.join(project, raw.replace("/", os.sep)))
+    if not (full == project or full.startswith(project + os.sep)):
+        raise ValueError("路径超出当前对话项目目录")
+    return full
+
+
+def _rel(project, full):
+    try:
+        return os.path.relpath(full, project)
+    except Exception:
+        return full
+
+
+def _tool_write_file(project, args):
+    full = _resolve_path(project, args.get("filename") or args.get("path"))
+    content = args.get("content")
+    if content is None:
+        content = ""
+    content = str(content)
+    os.makedirs(os.path.dirname(full) or project, exist_ok=True)
+    with open(full, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    return {"ok": True, "summary": "已写入 %s（%d 字符）" % (_rel(project, full), len(content)),
+            "output": "文件已写入：%s\n字符数：%d" % (full, len(content)),
+            "llm": "已写入 %s（%d 字符）" % (_rel(project, full), len(content)),
+            "file": {"action": "write", "path": _rel(project, full), "size": len(content.encode("utf-8"))}}
+
+
+def _tool_read_file(project, args):
+    full = _resolve_path(project, args.get("filename") or args.get("path"))
+    if not os.path.isfile(full):
+        raise ValueError("文件不存在：%s" % _rel(project, full))
+    with open(full, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    lines = text.splitlines()
+    start = args.get("start_line")
+    end = args.get("end_line")
+    try:
+        s = max(1, int(start)) if start else 1
+    except Exception:
+        s = 1
+    try:
+        e = min(len(lines), int(end)) if end else len(lines)
+    except Exception:
+        e = len(lines)
+    selected = "\n".join(lines[s - 1:e]) if lines else ""
+    maxc = 14000
+    clipped = selected[:maxc] + ("\n…（已截断）" if len(selected) > maxc else "")
+    return {"ok": True, "summary": "已读取 %s（%d 行）" % (_rel(project, full), len(lines)),
+            "output": clipped or "（空文件）", "llm": clipped or "（空文件）"}
+
+
+def _tool_edit_file(project, args):
+    full = _resolve_path(project, args.get("filename") or args.get("path"))
+    if not os.path.isfile(full):
+        raise ValueError("文件不存在：%s" % _rel(project, full))
+    old = str(args.get("old_string") or "")
+    new = str(args.get("new_string") or "")
+    if not old:
+        raise ValueError("old_string 不能为空")
+    with open(full, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    count = text.count(old)
+    if count <= 0:
+        raise ValueError("未找到要替换的内容（old_string 不匹配）")
+    if count > 1 and not args.get("replace_all"):
+        raise ValueError("old_string 出现了 %d 次，请提供更多上下文或设置 replace_all=true" % count)
+    text2 = text.replace(old, new) if args.get("replace_all") else text.replace(old, new, 1)
+    with open(full, "w", encoding="utf-8", newline="") as f:
+        f.write(text2)
+    n = count if args.get("replace_all") else 1
+    return {"ok": True, "summary": "已修改 %s（替换 %d 处）" % (_rel(project, full), n),
+            "output": "文件已更新：%s" % full, "llm": "已修改 %s（替换 %d 处）" % (_rel(project, full), n)}
+
+
+def _tool_list_files(project, args):
+    out = []
+    for base, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if d not in (".newera", "__pycache__", "node_modules", ".git")]
+        for fn in files:
+            full = os.path.join(base, fn)
+            try:
+                sz = os.path.getsize(full)
+            except Exception:
+                continue
+            out.append("%s (%d B)" % (_rel(project, full).replace("\\", "/"), sz))
+        if len(out) > 500:
+            break
+    out = sorted(out)[:500]
+    text = "\n".join(out) if out else "（项目目录为空）"
+    return {"ok": True, "summary": "共 %d 个文件" % len(out), "output": text, "llm": text}
+
+
+def _tool_search_files(project, args):
+    q = str(args.get("query") or "")
+    if not q:
+        raise ValueError("query 不能为空")
+    out = []
+    for base, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if d not in (".newera", "__pycache__", "node_modules", ".git")]
+        for fn in files:
+            full = os.path.join(base, fn)
+            if os.path.getsize(full) > 2 * 1024 * 1024:
+                continue
+            try:
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    for i, line in enumerate(f, 1):
+                        if q.lower() in line.lower():
+                            out.append("%s:%d:%s" % (_rel(project, full).replace("\\", "/"), i, line.strip()[:240]))
+                            if len(out) >= 80:
+                                break
+            except Exception:
+                continue
+            if len(out) >= 80:
+                break
+    text = "\n".join(out) if out else "没有找到匹配内容"
+    return {"ok": True, "summary": "找到 %d 处匹配" % len(out), "output": text, "llm": text}
+
+
+def _tool_delete_file(project, args):
+    full = _resolve_path(project, args.get("filename") or args.get("path"))
+    if not os.path.isfile(full):
+        raise ValueError("文件不存在：%s" % _rel(project, full))
+    os.remove(full)
+    return {"ok": True, "summary": "已删除 %s" % _rel(project, full),
+            "output": "已删除：%s" % full, "llm": "已删除 %s" % _rel(project, full)}
+
+
+def _tool_upload_file(project, cid, args):
+    files = args.get("files")
+    if isinstance(files, str):
+        files = [files]
+    if not isinstance(files, list) or not files:
+        raise ValueError("files 不能为空")
+    uploaded = []
+    downloads = []
+    note = str(args.get("note") or "")
+    for f in files[:12]:
+        full = _resolve_path(project, f)
+        if not os.path.isfile(full):
+            raise ValueError("要交付的文件不存在：%s" % f)
+        size = os.path.getsize(full)
+        if size > 75 * 1024 * 1024:
+            raise ValueError("单个文件超过 75MB，无法交付：%s" % os.path.basename(full))
+        with open(full, "rb") as fh:
+            raw = fh.read()
+        name = os.path.basename(full)
+        try:
+            status, data = _http_json(_server() + "/api/local/runtime/deliver", {
+                "cid": cid, "name": name, "note": note,
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+            }, {"X-Local-Token": _token()}, timeout=180)
+        except Exception as e:
+            raise RuntimeError("上传交付文件失败：%s" % str(e)[:200])
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RuntimeError("上传交付文件失败：%s" % ((data or {}).get("error") or "服务器拒绝"))
+        up = data.get("upload") or {}
+        url = up.get("url") or ""
+        uploaded.append(name)
+        downloads.append({"name": name, "url": url})
+    lines = ["已交付文件："] + ["- %s → %s" % (d["name"], d["url"]) for d in downloads]
+    return {"ok": True, "summary": "已交付 %d 个文件" % len(downloads),
+            "output": "\n".join(lines), "llm": "\n".join(lines), "downloads": downloads}
+
+
+# ------------------------------------------------------------------ 终端与桌面工具（走本机 worker 执行队列）
+def _submit(action, params, timeout=180):
+    fn = BRIDGE.get("submit")
+    if not fn:
+        return {"ok": False, "error": "本地执行器未初始化"}
+    return fn(action, params, timeout)
+
+
+def _save_shot_b64(cid, b64):
+    if not b64 or not _server() or not _token():
+        return ""
+    try:
+        if b64.startswith("data:"):
+            b64 = b64.split(",", 1)[-1]
+        status, data = _http_json(_server() + "/api/local/runtime/shot",
+                                  {"cid": cid, "data_b64": b64},
+                                  {"X-Local-Token": _token()}, timeout=60)
+        if isinstance(data, dict) and data.get("ok"):
+            return str(data.get("url") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _tool_terminal_exec(project, args):
+    cmd = str(args.get("command") or "").strip()
+    if not cmd:
+        raise ValueError("command 不能为空")
+    try:
+        timeout = int(min(max(float(args.get("timeout") or 120), 5), 900))
+    except Exception:
+        timeout = 120
+    params = {
+        "command": cmd,
+        "shell": str(args.get("shell") or "powershell").lower(),
+        "timeout": timeout,
+        "project_dir": project,
+        "cwd": args.get("cwd") or project,
+        "background": bool(args.get("background")),
+    }
+    if params["shell"] not in ("powershell", "bash", "cmd"):
+        params["shell"] = "powershell"
+    res = _submit("terminal_exec", params, timeout=timeout + 40)
+    res = res if isinstance(res, dict) else {"ok": False, "error": "本地终端没有返回结果"}
+    out = str(res.get("output") or res.get("error") or "")
+    exit_code = res.get("exit_code")
+    ok = bool(res.get("ok")) and (exit_code in (0, None) or params.get("background"))
+    if len(out) > 16000:
+        out = out[:16000] + "\n…（输出已截断）"
+    summary = ""
+    if ok:
+        if params.get("background"):
+            summary = "已在后台启动"
+        else:
+            summary = "exit 0 · %s 秒" % res.get("elapsed", 0)
+    else:
+        summary = (str(res.get("error") or ("exit %s" % exit_code)) or "命令执行失败")[:160]
+    return {"ok": ok, "summary": summary, "output": out or "（无输出）",
+            "llm": out or "（无输出）", "elapsed": res.get("elapsed", 0)}
+
+
+_DESKTOP_TOOLS = {
+    "desktop_launch", "desktop_screenshot", "desktop_click", "desktop_double_click",
+    "desktop_type", "desktop_key_combo", "desktop_scroll", "desktop_drag",
+    "desktop_windows", "desktop_focus", "desktop_active_window",
+}
+
+
+def _tool_desktop(project, cid, name, args):
+    params = dict(args or {})
+    for k in ("session_id", "scope", "crop", "trim", "title", "hwnd"):
+        if k in args and args[k] in (None, ""):
+            params.pop(k, None)
+    if name == "desktop_launch":
+        path = args.get("path")
+        cwd = args.get("cwd")
+        if path and not cwd:
+            try:
+                cwd = os.path.dirname(_resolve_path(project, path))
+                params["cwd"] = cwd
+            except Exception:
+                pass
+    timeout = 90 if name != "desktop_screenshot" else 60
+    res = _submit(name, params, timeout=timeout)
+    res = res if isinstance(res, dict) else {"ok": False, "error": "桌面工具没有返回结果"}
+    shot_url = ""
+    if res.get("screenshot_b64"):
+        shot_url = _save_shot_b64(cid, res.get("screenshot_b64"))
+        res = dict(res)
+        res.pop("screenshot_b64", None)
+    ok = bool(res.get("ok"))
+    out = str(res.get("output") or res.get("summary") or res.get("error") or "")
+    if not out and ok:
+        out = "操作已完成"
+    if name == "desktop_windows" and isinstance(res.get("windows"), list):
+        out = "\n".join(str(x) for x in res.get("windows")[:40]) or "当前没有可见窗口"
+    elif name == "desktop_launch" and ok:
+        out = "已启动 %s（session_id=%s）" % (args.get("app") or args.get("path") or "", res.get("session_id") or "")
+    elif name == "desktop_screenshot" and ok:
+        out = "截图已完成" + ("，已展示给用户" if shot_url else "")
+    if len(out) > 4000:
+        out = out[:4000] + "…"
+    summary = out.splitlines()[0][:120] if out else ("已完成" if ok else "操作失败")
+    rr = {"ok": ok, "summary": summary, "output": out, "llm": out,
+          "elapsed": res.get("elapsed", 0)}
+    if shot_url:
+        rr["screenshot_url"] = shot_url
+        rr["screenshots"] = [shot_url]
+    if res.get("downloads"):
+        rr["downloads"] = res.get("downloads")
+    return rr
+
+
+def _tool_wait(args, stop_event):
+    try:
+        sec = int(min(max(float(args.get("seconds") or 5), 0.2), 120))
+    except Exception:
+        sec = 5
+    stop_event.wait(sec)
+    reason = str(args.get("reason") or "")
+    msg = "已等待 %d 秒%s" % (sec, ("（%s）" % reason) if reason else "")
+    return {"ok": True, "summary": msg, "output": msg, "llm": msg}
+
+
+def _execute_tool(cid, project, name, args, stop_event):
+    if name == "terminal_exec":
+        return _tool_terminal_exec(project, args)
+    if name == "write_file":
+        return _tool_write_file(project, args)
+    if name == "read_file":
+        return _tool_read_file(project, args)
+    if name == "edit_file":
+        return _tool_edit_file(project, args)
+    if name == "list_files":
+        return _tool_list_files(project, args)
+    if name == "search_files":
+        return _tool_search_files(project, args)
+    if name == "delete_file":
+        return _tool_delete_file(project, args)
+    if name == "upload_file":
+        return _tool_upload_file(project, cid, args)
+    if name in _DESKTOP_TOOLS:
+        return _tool_desktop(project, cid, name, args)
+    if name == "wait":
+        return _tool_wait(args, stop_event)
+    raise ValueError("未知工具：%s" % name)
+
+
+# ------------------------------------------------------------------ 工具定义（OpenAI function calling）
+def _p(desc, type="string", **kw):
+    d = {"type": type, "description": desc}
+    d.update(kw)
+    return d
+
+
+def _fn(name, desc, props, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props or {}, "required": required or []},
+    }}
+
+
+TOOL_DEFS = [
+    _fn("terminal_exec",
+        "在用户本地 Windows 电脑上执行命令（默认 PowerShell，可传 shell=bash 使用 Git Bash，shell=cmd 使用 cmd）。"
+        "默认工作目录是当前对话项目目录。设置壁纸、改注册表、下载文件、启动程序、编译等都可以用本工具。"
+        "长命令可把 timeout 设为 900；后台常驻用 background=true。",
+        {"command": _p("完整命令"),
+         "shell": _p("powershell / bash / cmd，默认 powershell"),
+         "cwd": _p("工作目录（可选，默认当前对话项目目录）"),
+         "timeout": _p("超时秒数，默认 120，最大 900", "number"),
+         "background": _p("是否后台运行", "boolean")},
+        ["command"]),
+    _fn("write_file", "新建或整体覆盖文件（UTF-8）。路径相对当前对话项目目录。",
+        {"filename": _p("文件路径"), "content": _p("完整文件内容")}, ["filename", "content"]),
+    _fn("read_file", "读取文本文件内容，可指定起止行号。",
+        {"filename": _p("文件路径"), "start_line": _p("起始行", "integer"),
+         "end_line": _p("结束行", "integer")}, ["filename"]),
+    _fn("edit_file", "对已有文件做精确字符串替换，old_string 需唯一。",
+        {"filename": _p("文件路径"), "old_string": _p("要替换的原文"),
+         "new_string": _p("替换后的内容"), "replace_all": _p("是否全部替换", "boolean")},
+        ["filename", "old_string", "new_string"]),
+    _fn("list_files", "列出当前对话项目目录里的文件。", {}),
+    _fn("search_files", "在当前对话项目目录里搜索文本内容。",
+        {"query": _p("搜索关键词"), "max_results": _p("最多结果数", "integer")}, ["query"]),
+    _fn("delete_file", "删除文件。", {"filename": _p("文件路径")}, ["filename"]),
+    _fn("desktop_launch",
+        "在用户本机真实桌面启动应用（如 notepad、explorer、calc、msedge、mspaint），也可传 path 启动任意 EXE；"
+        "返回 session_id，后续 desktop_* 坐标与截图操作使用它。",
+        {"app": _p("应用名"), "path": _p("EXE 完整路径"), "args": _p("启动参数（可选）"),
+         "cwd": _p("启动目录（可选）")}),
+    _fn("desktop_screenshot", "截取本机桌面或应用窗口并展示给用户。传 session_id 可只截应用窗口；scope 可选 window/all/screen。",
+        {"session_id": _p("应用会话 ID"), "scope": _p("window / all / screen"),
+         "crop": _p("裁剪区域 [x,y,w,h]"), "trim": _p("是否裁剪纯色边框", "boolean")}),
+    _fn("desktop_click", "在应用窗口内点击（坐标相对窗口左上角）。",
+        {"session_id": _p("应用会话 ID"), "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")},
+        ["session_id", "x", "y"]),
+    _fn("desktop_double_click", "在应用窗口内双击。",
+        {"session_id": _p("应用会话 ID"), "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")},
+        ["session_id", "x", "y"]),
+    _fn("desktop_type", "向当前焦点输入文字（支持中文），submit=true 输入后回车。",
+        {"session_id": _p("应用会话 ID"), "text": _p("要输入的文字"),
+         "submit": _p("输入后回车", "boolean")}, ["session_id", "text"]),
+    _fn("desktop_key_combo", "按组合键，例如 ctrl+c、ctrl+s、alt+F4。",
+        {"session_id": _p("应用会话 ID"), "combo": _p("组合键")}, ["session_id", "combo"]),
+    _fn("desktop_scroll", "在应用窗口内滚动滚轮，clicks 正数向上、负数向下。",
+        {"session_id": _p("应用会话 ID"), "clicks": _p("滚轮格数", "number"),
+         "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")}, ["session_id"]),
+    _fn("desktop_windows", "列出当前桌面上打开的窗口标题。", {}),
+    _fn("desktop_focus", "按标题或句柄把窗口切到前台。",
+        {"session_id": _p("应用会话 ID"), "title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer")}),
+    _fn("desktop_drag", "在应用窗口内从 (x,y) 拖动到 (to_x,to_y)。",
+        {"session_id": _p("应用会话 ID"), "x": _p("起点 x", "number"), "y": _p("起点 y", "number"),
+         "to_x": _p("终点 x", "number"), "to_y": _p("终点 y", "number"),
+         "duration": _p("拖动时长秒", "number")}, ["session_id", "x", "y", "to_x", "to_y"]),
+    _fn("upload_file", "把完成的作品文件交给用户（上传到本次对话，用户可下载）。",
+        {"files": {"type": "array", "items": {"type": "string"}, "description": "文件路径数组"},
+         "note": _p("交付说明（可选）")}, ["files"]),
+    _fn("wait", "等待一段时间（秒），用于等启动完成等。",
+        {"seconds": _p("等待秒数", "number"), "reason": _p("原因")}),
+]
+
+
+def build_system_prompt(cid, username, project, uploads=None):
+    attach = _dirs().get("attach") or os.path.join(_dirs().get("root") or ".", "attach")
+    lines = []
+    lines.append("你是新启年AI（NewEra Copilot）的工作模式助手，当前运行在用户自己的 Windows 电脑（本地电脑）上。"
+                 "这不是云电脑，也不是虚拟桌面；所有工具都在用户本机直接执行。")
+    lines.append("【工作方式】\n"
+                 "- 先按用户真正的要求行事：能直接回答就直接回答；需要执行命令、操作文件、操作桌面应用时再调用工具。\n"
+                 "- 不需要套用固定流程，不要为了展示结果额外制作页面或报告。\n"
+                 "- 最终回复用简洁自然的中文，只讲结果；不要输出 emoji；不要暴露内部路径、端口、127.0.0.1 等内部信息，"
+                 "用户明确问文件保存在哪里时可以用自然语言说明。")
+    lines.append("【本地环境】\n"
+                 "- 当前对话的独立项目目录：%s（文件工具的相对路径都基于这里，终端默认也在这里）。\n"
+                 "- 不要使用 C:\\workspace\\neswork、/root/neswork 等云端路径；本任务所有成品放在当前项目目录。\n"
+                 "- 用户上传的附件目录：%s。\n"
+                 "- 终端默认是 Windows PowerShell；只有需要 bash 语法时才传 shell=\"bash\"（Git Bash 可用）。\n"
+                 "- 设置桌面壁纸、修改注册表、下载/生成图片、启动程序等可以直接用 terminal_exec 执行 PowerShell，"
+                 "不需要桌面键鼠工具；只有操作没有命令行的图形软件时才用 desktop_* 工具（先 desktop_launch，再 screenshot/click/type）。\n"
+                 "- 文件：新建/整体覆盖用 write_file，局部修改用 edit_file，查看用 read_file/list_files/search_files。\n"
+                 "- 需要交给用户下载的成品用 upload_file（路径相对项目目录）；存在项目目录里也可以告诉用户。\n"
+                 "- 写文件改文件不要用 PowerShell here-string 拼大段代码，优先用 write_file；命令失败先看报错换正确方式。"
+                 % (project, attach))
+    if uploads:
+        names = []
+        for u in uploads:
+            if isinstance(u, dict) and u.get("name"):
+                names.append("- %s（%s）" % (u["name"], os.path.join(attach, u["name"])))
+        if names:
+            lines.append("【本轮上传的附件】\n" + "\n".join(names))
+    lines.append("当前用户：%s。" % (username or "用户"))
+    return "\n\n".join(lines)
+
+
+# ------------------------------------------------------------------ 主循环
+class LocalRun:
+    def __init__(self, body):
+        self.cid = str(body.get("cid") or "")
+        self.run_id = str(body.get("run_id") or uuid.uuid4().hex[:12])
+        self.title = str(body.get("title") or "")
+        self.username = str(body.get("username") or "")
+        self.model = str(body.get("model") or "")
+        self.thinking = str(body.get("thinking") or "adaptive")
+        self.effort = body.get("effort")
+        self.message_for_ai = str(body.get("message_for_ai") or body.get("message") or "")
+        self.history = body.get("history") if isinstance(body.get("history"), list) else []
+        self.uploads = body.get("uploads") if isinstance(body.get("uploads"), list) else []
+        self.stop_event = threading.Event()
+        self.project = project_dir(self.cid)
+        self.tools_used = []
+        self.reasoning_parts = []
+        self.final_text = ""
+
+    def emit(self, ev):
+        ev = dict(ev or {})
+        ev.setdefault("ts", time.time())
+        _post_event(self.cid, self.run_id, ev)
+
+    def run(self):
+        try:
+            self.emit({"type": "status", "text": "本地电脑正在处理…"})
+            system = build_system_prompt(self.cid, self.username, self.project, self.uploads)
+            messages = [{"role": "system", "content": system}]
+            for m in self.history[-20:]:
+                role = m.get("role")
+                content = m.get("content")
+                if role in ("user", "assistant") and content:
+                    messages.append({"role": role, "content": str(content)})
+            messages.append({"role": "user", "content": self.message_for_ai or "请继续。"})
+
+            final_content = ""
+            for turn in range(MAX_TURNS):
+                if self.stop_event.is_set():
+                    return
+                data = _llm_call(self.cid, messages, TOOL_DEFS, self.model, self.thinking,
+                                 self.effort, self.stop_event)
+                if data is None:
+                    return
+                content = str(data.get("content") or "")
+                reasoning = str(data.get("reasoning") or "")
+                tool_calls = data.get("tool_calls") or []
+                if reasoning:
+                    self.reasoning_parts.append(reasoning)
+                    for i in range(0, len(reasoning), 400):
+                        self.emit({"type": "reasoning", "text": reasoning[i:i + 400]})
+                if not tool_calls:
+                    final_content = content.strip() or "已经处理完成。"
+                    break
+
+                calls = []
+                for i, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                        args_str = json.dumps(args, ensure_ascii=False)
+                    else:
+                        args_str = str(raw_args or "{}")
+                        try:
+                            args = json.loads(args_str) if args_str.strip() else {}
+                        except Exception:
+                            args = {}
+                        if not isinstance(args, dict):
+                            args = {}
+                    call_id = str(tc.get("id") or ("call_" + uuid.uuid4().hex[:12]))
+                    calls.append({"id": call_id, "name": name, "args": args, "args_str": args_str})
+
+                assistant_msg = {"role": "assistant", "content": content,
+                                 "tool_calls": [{"id": c["id"], "type": "function",
+                                                 "function": {"name": c["name"], "arguments": c["args_str"]}}
+                                                for c in calls]}
+                if reasoning:
+                    assistant_msg["reasoning_content"] = reasoning
+                messages.append(assistant_msg)
+
+                for c in calls:
+                    if self.stop_event.is_set():
+                        return
+                    name, args, call_id = c["name"], c["args"], c["id"]
+                    display_args = args
+                    args_text = ""
+                    if name in ("write_file", "read_file", "edit_file", "delete_file"):
+                        args_text = str(args.get("filename") or args.get("path") or "")
+                        if name == "write_file":
+                            display_args = {k: v for k, v in args.items() if k != "content"}
+                    elif name == "search_files":
+                        args_text = str(args.get("query") or "")
+                    elif name == "terminal_exec":
+                        args_text = str(args.get("command") or "")[:300]
+                    self.emit({"type": "tool_call", "id": call_id, "name": name,
+                               "args": display_args, "args_text": args_text[:400],
+                               "worker": "本地电脑"})
+                    started = time.time()
+                    try:
+                        res = _execute_tool(self.cid, self.project, name, args, self.stop_event)
+                        res = res if isinstance(res, dict) else {"ok": True, "output": str(res)}
+                    except Exception as e:
+                        res = {"ok": False, "summary": str(e)[:160], "output": str(e)[:2000],
+                               "llm": str(e)[:2000], "error": str(e)[:500]}
+                    elapsed = round(time.time() - started, 2)
+                    if not res.get("elapsed"):
+                        res["elapsed"] = elapsed
+                    ok = bool(res.get("ok"))
+                    summary = str(res.get("summary") or ("已完成" if ok else "失败"))
+                    output = str(res.get("output") or "")
+                    llm_out = str(res.get("llm") or output or "")
+                    ev = {"type": "tool_result", "id": call_id, "name": name, "ok": ok,
+                          "summary": summary, "output": output[:6000],
+                          "worker": "本地电脑", "elapsed": res.get("elapsed", elapsed),
+                          "error": "" if ok else str(res.get("error") or summary)[:500]}
+                    if res.get("screenshot_url"):
+                        ev["screenshot_url"] = res["screenshot_url"]
+                    if res.get("screenshots"):
+                        ev["screenshots"] = res["screenshots"]
+                    if res.get("downloads"):
+                        ev["downloads"] = res["downloads"]
+                    self.emit(ev)
+                    if res.get("file"):
+                        f = res["file"]
+                        self.emit({"type": "file", "action": f.get("action") or "write",
+                                   "path": f.get("path") or "", "size": f.get("size") or 0})
+                    self.tools_used.append({
+                        "id": call_id, "name": name, "args": display_args,
+                        "ok": ok, "summary": summary, "output": output[:4000],
+                        "worker": "本地电脑", "elapsed": res.get("elapsed", elapsed),
+                        "screenshot_url": ev.get("screenshot_url") or "",
+                        "screenshots": ev.get("screenshots") or [],
+                        "error": ev.get("error") or "",
+                        "downloads": ev.get("downloads") or [],
+                    })
+                    if len(llm_out) > MAX_LLM_OUTPUT:
+                        llm_out = llm_out[:MAX_LLM_OUTPUT] + "\n…（结果过长已截断）"
+                    if not ok:
+                        llm_out = "工具执行失败：" + (llm_out or summary)
+                    messages.append({"role": "tool", "tool_call_id": call_id, "content": llm_out})
+            else:
+                final_content = "任务步骤较多，已达到单轮上限；请回复“继续”接着执行。"
+
+            if self.stop_event.is_set():
+                return
+            self.final_text = final_content
+            for i in range(0, len(final_content), 48):
+                self.emit({"type": "delta", "text": final_content[i:i + 48]})
+                time.sleep(0.006)
+            self.emit({"type": "__finish", "content": final_content,
+                       "reasoning": "".join(self.reasoning_parts),
+                       "tools": self.tools_used, "error": ""})
+        except Exception as e:
+            err = str(e) or e.__class__.__name__
+            self.emit({"type": "__finish", "content": "",
+                       "reasoning": "".join(self.reasoning_parts),
+                       "tools": self.tools_used, "error": err[:400]})
+        finally:
+            with RUNS_LOCK:
+                RUNS.pop(self.cid, None)
+
+
+def start_run(body):
+    cid = str((body or {}).get("cid") or "")
+    if not cid:
+        return {"ok": False, "error": "缺少 cid"}
+    with RUNS_LOCK:
+        old = RUNS.get(cid)
+        if old is not None and old[1].is_alive():
+            return {"ok": False, "error": "当前对话已有本地任务正在执行"}
+        run = LocalRun(body)
+        t = threading.Thread(target=run.run, name="local-agent-" + cid[:8], daemon=True)
+        RUNS[cid] = (run, t)
+        t.start()
+    return {"ok": True, "run_id": run.run_id, "project_dir": run.project}
+
+
+def stop_run(cid):
+    with RUNS_LOCK:
+        item = RUNS.get(str(cid))
+    if not item:
+        return {"ok": True, "stopped": False}
+    run = item[0]
+    run.stop_event.set()
+    return {"ok": True, "stopped": True}
