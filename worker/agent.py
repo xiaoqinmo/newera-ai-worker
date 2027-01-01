@@ -3070,13 +3070,8 @@ def main():
     if not args.no_tunnel:
         t = threading.Thread(target=tunnel_loop, args=(args,), daemon=True)
         t.start()
-    if args.os == "linux" and not args.no_preview:
-        try:
-            threading.Thread(target=preview_server_loop, daemon=True).start()
-        except Exception as e:
-            print("[preview] start failed: %s" % e, flush=True)
-        if not args.no_tunnel:
-            threading.Thread(target=preview_tunnel_loop, args=(args,), daemon=True).start()
+    # 不再由系统自动启动 8090 静态预览服务和预览反向隧道：页面验收/公网预览时由 AI 自己用
+    # terminal_exec（background=true）启动静态服务（如 python3 -m http.server 8090），再用 preview 映射。
     w = threading.Thread(target=job_loop, args=(args.os,), daemon=True)
     w.start()
     # 先起 MCP 聚合网关（Playwright / Filesystem / Desktop Commander），再对外提供 /mcp

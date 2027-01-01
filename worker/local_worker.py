@@ -644,6 +644,9 @@ class LocalHandler(BaseHTTPRequestHandler):
         if path == "/mcp":
             self._mcp_post()
             return
+        if path == "/local_preview_proxy":
+            self._preview_proxy()
+            return
         if path == "/pty/open":
             body = self._json_body(1024 * 1024) or {}
             try:
@@ -760,6 +763,63 @@ class LocalHandler(BaseHTTPRequestHandler):
                              "path": target})
         except Exception as e:
             self._send(500, {"ok": False, "error": "写入失败：%s" % str(e)[:160]})
+
+    def _preview_proxy(self):
+        """主站本地预览中继：把一个 HTTP 请求转发到本机 127.0.0.1:<port>，返回状态/响应头/正文。"""
+        import http.client
+        body = self._json_body(20 * 1024 * 1024)
+        if not isinstance(body, dict):
+            self._send(400, {"ok": False, "error": "bad request"})
+            return
+        try:
+            port = int(body.get("port") or 0)
+        except Exception:
+            port = 0
+        if not (1 <= port <= 65535):
+            self._send(200, {"ok": False, "status": 502, "error": "本地端口不合法"})
+            return
+        method = str(body.get("method") or "GET").upper()
+        target = str(body.get("path") or "/")
+        if not target.startswith("/"):
+            target = "/" + target
+        hdrs = {}
+        for pair in (body.get("headers") or []):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                k, v = str(pair[0]), str(pair[1])
+                if k and "\r" not in k and "\n" not in k:
+                    hdrs[k] = v
+        for h in ("Connection", "Keep-Alive", "Transfer-Encoding", "Content-Length",
+                  "Upgrade", "Proxy-Connection", "TE", "Trailer"):
+            hdrs.pop(h, None)
+        hdrs["Accept-Encoding"] = "identity"
+        data = None
+        if body.get("body_b64"):
+            try:
+                data = base64.b64decode(body.get("body_b64") or "")
+            except Exception:
+                data = None
+        conn = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=25)
+            conn.request(method, target, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            raw = b"" if method == "HEAD" else resp.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                out = {"ok": False, "status": 502, "error": "响应内容超过 8MB，预览中继不支持"}
+            else:
+                out = {"ok": True, "status": resp.status,
+                       "headers": [[k, v] for k, v in resp.getheaders()],
+                       "body_b64": base64.b64encode(raw).decode("ascii")}
+        except Exception as e:
+            out = {"ok": False, "status": 502,
+                   "error": "本机端口 %d 没有响应（%s）" % (port, (str(e) or e.__class__.__name__)[:120])}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self._send(200, out)
 
     def _mcp_post(self):
         body = self._json_body(32 * 1024 * 1024)

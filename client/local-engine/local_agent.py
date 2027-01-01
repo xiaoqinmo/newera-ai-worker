@@ -1047,7 +1047,7 @@ ASK_USER_WAIT = 1500            # 等用户回答的最长时间（秒）
 
 def is_server_tool(name):
     name = str(name or "")
-    return name in ("web_search", "sso_info", "design_guide") or name.startswith(SERVER_TOOL_PREFIXES)
+    return name in ("web_search", "sso_info", "design_guide", "preview") or name.startswith(SERVER_TOOL_PREFIXES)
 
 
 def _http_get_json(url, headers=None, timeout=60):
@@ -1578,6 +1578,11 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "内容写在参数里一次生成；不要用 write_file 往文本项目里塞二进制，也不要写脚本手搓 Office 文件。\n"
                  "- 联网搜索用 web_search（主站联网搜索，返回标题、链接、正文）；查资料、核对最新信息、找官网时优先用它。"
                  "新启年生态工具也能直接调用：sso_info（当前账号资料）、dns_* / cdn_* / mail_* / api_* / seven_* / mozhu_*（DNS、CDN、邮箱、API 平台、SevenEndpoint 杀毒控制台、墨竹论坛）。\n"
+                 "- 预览：用户说“预览链接 / 给我预览 / 公网地址 / 预览一下”或做好了本地网站想让用户直接打开看时，"
+                 "先用终端在本机启动服务（如项目目录里 python -m http.server 8090），再调用 preview 工具"
+                 "（action=\"create\", local_port=8090, protocol=\"tcp\", mode=\"domain\"），把返回的 "
+                 "https://p-xxxxxxxx.preview.newera2625.top/ 链接原样告诉用户并说明 1 小时内有效；"
+                 "不要用 127.0.0.1 链接当预览，也不要改为调用 cdn_deploy（只有用户明确说部署到 CDN 才用 CDN）。\n"
                  "- 要做网页、前端界面、H5 页面时先调用 design_guide 拿页面设计规范；拿不准、需要用户在几个选项里做选择时用 ask_user 问用户，不要自己替用户拍板。\n"
                  "- 成品按用户要求放到指定位置（桌面、项目目录等）就完成了；只有用户明确要文件发到对话里才用 upload_file，\n"
                  "  自己不要主动上传副本，也不要在回复里汇报上传。\n"
@@ -1780,6 +1785,10 @@ class LocalRun:
                         args_text = str(args.get("filename") or "")[:300]
                     elif name == "web_search":
                         args_text = str(args.get("query") or "")[:300]
+                    elif name == "preview":
+                        args_text = ("%s %s 端口 %s" % (args.get("action") or "create",
+                                                        args.get("mode") or "domain",
+                                                        args.get("local_port") or "-")).strip()[:100]
                     if name == "design_guide":
                         # 设计规范直接喂给模型，不在对话里显示这个工具卡（和云端一致）
                         try:

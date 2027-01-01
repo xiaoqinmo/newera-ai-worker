@@ -471,13 +471,13 @@ def _build_system_prompt(cid, username, device, is_win, all_uploads):
     p.append("【环境】\n"
              "- 云电脑项目工作目录：%s（文件工具自动映射到这里；构建/截图/附件目录分别在 %s 附近）。\n"
              "- 工具机附件目录：%s；用户上传的文件优先用 list_uploads/read_upload/extract_upload 等工具查看真实内容。\n"
-             "- terminal_exec 在项目目录执行命令；安装/编译 timeout 可设 900；起长期服务用 background=true 并使用 8100 以上端口，不要结束内置预览服务 8090。"
+             "- terminal_exec 在项目目录执行命令；安装/编译 timeout 可设 900；起长期服务用 background=true 并使用 8100 以上端口（静态验收服务可用 8090，由你自己用 terminal_exec 启动）。"
              % (work_dir, work_dir.rsplit("/", 1)[0] if "/" in work_dir else work_dir, att_dir))
     p.append("【工具使用】\n"
              "- 文件：新建/整体重写用 write_file，局部修改用 edit_file，查看用 read_file/list_files/read_all_files/search_files；写入路径是相对项目目录的路径。\n"
              "- 上传与交付：用户上传的附件用 list_uploads/read_upload/view_upload_image/extract_upload；要交给用户下载的成品用 upload_file（交哪些、交几个由你决定，系统不自动打包、不自动上传）。\n"
              "- 办公文件：需要 Word/PPT/Excel 时用 create_docx / create_pptx / create_xlsx 生成到云电脑工作目录，用户需要下载时再用 upload_file 上传。\n"
-             "- 网页/静态站：工具机内置预览在 http://127.0.0.1:8090/；只有用户需要预览或交付网页/服务时才用 preview 生成公网映射，不要擅自部署 CDN。\n"
+             "- 网页/静态站：没有系统内置预览服务；需要 browser_* 打开或验收时，自己在项目目录用 terminal_exec（background=true）启动静态服务（如 python3 -m http.server 8090，Windows 用 python），再访问 http://127.0.0.1:8090/；用户需要预览或交付网页/服务时用 preview 生成公网映射（local_port 填实际端口，mode=domain 首选），并把服务保留到任务结束；不要擅自部署 CDN。\n"
              "- 浏览器与终端：使用 browser_* 和 terminal_exec；工具失败先看报错换方式，仍失败就如实说明。\n"
              "- 风险操作会弹确认，被拒绝立即停止；不要绕过权限。\n")
     p.append(ae.IDENTITY_RULES)

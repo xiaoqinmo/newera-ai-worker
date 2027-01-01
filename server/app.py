@@ -89,6 +89,11 @@ async def lifespan(app):
     except Exception as e:
         print("[deliver] init failed: %s" % str(e)[:120], flush=True)
     port_maps.init_db()
+    try:
+        import local_previews as _lpv
+        await _lpv.restore_active()
+    except Exception as _e:
+        print("[local-preview] restore failed: %s" % str(_e)[:140], flush=True)
     portmap_reap_task = asyncio.create_task(port_maps.reap_loop())
     import workspace_orchestrator
     workspace_orchestrator.start()
@@ -107,6 +112,11 @@ async def lifespan(app):
         await portmap_reap_task
     except asyncio.CancelledError:
         pass
+    except Exception:
+        pass
+    try:
+        import local_previews as _lpv
+        await _lpv.stop_all()
     except Exception:
         pass
     cleanup_task.cancel()
@@ -2519,6 +2529,28 @@ _LOCAL_SERVER_TOOL_PREFIXES = ("dns_", "cdn_", "mail_", "api_", "seven_", "mozhu
 _LOCAL_SERVER_TOOL_SKIP = {"cdn_pull", "mozhu_upload_image"}
 
 
+def _local_preview_tool_def():
+    """本地电脑版 preview 工具定义：沿用云端定义，把“云电脑”改成“本地电脑”，并说明本地限制。"""
+    for d in (getattr(tools, "TOOL_DEFS", None) or []):
+        fn = d.get("function") if isinstance(d, dict) else None
+        if (fn or {}).get("name") != "preview":
+            continue
+        try:
+            dd = json.loads(json.dumps(d, ensure_ascii=False))
+        except Exception:
+            dd = d
+        f2 = dd.get("function") or {}
+        desc = str(f2.get("description") or "").replace("云电脑", "本地电脑")
+        desc += ("\n【本地电脑说明】预览由主站中继临时暴露到公网：先在本机启动服务并监听 127.0.0.1:<local_port>，"
+                 "再调用 action=create（mode=domain 得到 https://<随机前缀>.preview.newera2625.top/ 的 HTTPS 链接，"
+                 "1 小时内有效）。本地电脑预览支持网页/HTTP 类 TCP 服务（如 python -m http.server、Flask、Vite 等），"
+                 "不支持 UDP，也不保证 WebSocket 长连接；返回的链接原样告诉用户并说明 1 小时内有效。")
+        f2["description"] = desc
+        dd["function"] = f2
+        return dd
+    return None
+
+
 def _local_server_tool_defs():
     out = []
     for d in (getattr(tools, "TOOL_DEFS", None) or []):
@@ -2526,6 +2558,10 @@ def _local_server_tool_defs():
         n = str((fn or {}).get("name") or "")
         if n in ("web_search", "sso_info"):
             out.append(d)
+        elif n == "preview":
+            pd = _local_preview_tool_def()
+            if pd:
+                out.append(pd)
         elif n.startswith(_LOCAL_SERVER_TOOL_PREFIXES) and n not in _LOCAL_SERVER_TOOL_SKIP:
             out.append(d)
     return out
@@ -2583,6 +2619,14 @@ async def api_local_runtime_tool(request: Request):
             tools.DEPLOY_CONSENT.add(cid)
         except Exception:
             pass
+    if name == "preview":
+        # 本地电脑的预览：固定把 worker_id 指向当前本地设备（避免走云端分配），默认 mode=domain 给出 HTTPS 链接
+        args = dict(args or {})
+        args["worker_id"] = row["id"]
+        if not args.get("mode"):
+            args["mode"] = "domain"
+        if not args.get("protocol"):
+            args["protocol"] = "tcp"
     try:
         res = await tools.execute_tool(name, args, row["username"], cid)
     except Exception as e:

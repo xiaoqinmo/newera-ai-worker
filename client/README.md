@@ -1,5 +1,14 @@
 # 新启年 AI 本地电脑客户端 v2
 
+## 2.2.6 更新
+
+- 本地电脑补齐 `preview` 预览链接工具：主站新增本地预览中继 `local_previews.py`（复用香港 `preview.newera2625.top` 域名与端口映射），本地电脑也能用 `preview(action=create, local_port=..., protocol=tcp, mode=domain)` 生成 HTTPS 预览链接（1 小时有效）；要求见开头说明（本地仅支持 HTTP/TCP、单次响应上限 8MB、不支持 WebSocket 长连接）。
+- 修复 `/api/local/runtime/tool` 调用本地 `preview` 时被云电脑分配逻辑改绑到云端工具机的问题：`tools.py` 里设备分配覆盖 `worker_id` 时保留 `win-loc-*` 本地设备。
+- 不再由系统自动启动 8090 静态预览服务：云端 Linux 工具机 `worker/agent.py` 移除 `preview_server_loop` / `preview_tunnel_loop` 的自动启动；本地客户端本来就不自动启动。静态/动态服务改由 AI 自己用 `terminal_exec` 启动（静态可用 8090，动态用 8100+），相关系统提示词、`terminal_exec` 描述同步更新，并去掉对 8090 的拦截。
+- 本地引擎 `local_agent.py` 把 `preview` 加入主站桥接工具，并在系统提示中指导 AI：先起本机 HTTP 服务，再调 `preview` 返回公网 HTTPS 预览链接，不要用 `127.0.0.1`、不要改走 `cdn_deploy`。
+- 本地 worker `local_worker.py` 新增 `/local_preview_proxy`，供主站预览中继转发 HTTP 请求到本机 127.0.0.1:<port>。
+- 本地电脑的预览链接和云电脑一样走香港映射；`port_maps.py` 删除/到期清理对本地设备改调 `local_previews.stop()`，不再分发到工具机。
+
 ## 2.2.5 更新
 
 - 修复本地任务“没做完却显示‘已经处理完成。’”：本地引擎原来在模型只回思考（无正文、无工具调用）时直接兜底“已经处理完成。”。
