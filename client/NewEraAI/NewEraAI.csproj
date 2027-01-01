@@ -10,8 +10,8 @@
     <AssemblyName>NewEraAI</AssemblyName>
     <RootNamespace>NewEraAI</RootNamespace>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <Version>2.1.0</Version>
-    <FileVersion>2.1.0.0</FileVersion>
+    <Version>2.2.0</Version>
+    <FileVersion>2.2.0.0</FileVersion>
     <Product>新启年 AI 本地电脑客户端</Product>
     <Company>新启年工作室</Company>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

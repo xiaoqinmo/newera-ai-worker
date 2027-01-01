@@ -369,12 +369,43 @@ _DESKTOP_TOOLS = {
     "desktop_launch", "desktop_screenshot", "desktop_click", "desktop_double_click",
     "desktop_type", "desktop_key_combo", "desktop_scroll", "desktop_drag",
     "desktop_windows", "desktop_focus", "desktop_active_window",
+    "desktop_attach", "desktop_click_text", "desktop_solo",
 }
+
+MAX_INLINE_IMAGES = 3          # 只把最近几张画面带进模型上下文，避免撑爆
+IMAGE_MAX_WIDTH = 1280
+
+
+def _image_data_url(b64, max_width=IMAGE_MAX_WIDTH):
+    """把截图压到合理尺寸后转成 data URL，给模型看。"""
+    if not b64:
+        return ""
+    try:
+        if b64.startswith("data:"):
+            return b64
+        try:
+            from io import BytesIO
+            from PIL import Image
+            raw = base64.b64decode(b64)
+            img = Image.open(BytesIO(raw))
+            if img.width > max_width:
+                h = max(1, int(img.height * max_width / img.width))
+                img = img.resize((max_width, h), Image.LANCZOS)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=82)
+            raw = buf.getvalue()
+            return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+        except Exception:
+            return "data:image/png;base64," + b64
+    except Exception:
+        return ""
 
 
 def _tool_desktop(project, cid, name, args):
     params = dict(args or {})
-    for k in ("session_id", "scope", "crop", "trim", "title", "hwnd"):
+    for k in ("session_id", "scope", "crop", "trim", "title", "hwnd", "text", "off", "index", "combo"):
         if k in args and args[k] in (None, ""):
             params.pop(k, None)
     if name == "desktop_launch":
@@ -390,8 +421,9 @@ def _tool_desktop(project, cid, name, args):
     res = _submit(name, params, timeout=timeout)
     res = res if isinstance(res, dict) else {"ok": False, "error": "桌面工具没有返回结果"}
     shot_url = ""
-    if res.get("screenshot_b64"):
-        shot_url = _save_shot_b64(cid, res.get("screenshot_b64"))
+    shot_b64 = res.get("screenshot_b64") or ""
+    if shot_b64:
+        shot_url = _save_shot_b64(cid, shot_b64)
         res = dict(res)
         res.pop("screenshot_b64", None)
     ok = bool(res.get("ok"))
@@ -403,7 +435,19 @@ def _tool_desktop(project, cid, name, args):
     elif name == "desktop_launch" and ok:
         out = "已启动 %s（session_id=%s）" % (args.get("app") or args.get("path") or "", res.get("session_id") or "")
     elif name == "desktop_screenshot" and ok:
-        out = "截图已完成" + ("，已展示给用户" if shot_url else "")
+        out = "截图已完成，画面已交给用户查看，同时你也可以直接看到这张图"
+        if res.get("screenshot_error"):
+            out += "；" + str(res.get("screenshot_error"))
+    elif name == "desktop_attach" and ok:
+        head = "已接管窗口「%s」（session_id=%s）" % (res.get("window_title") or "", res.get("session_id") or "")
+        els = str(res.get("elements_text") or "")
+        out = head + ("\n窗口里可点的控件：\n" + els if els else "\n没读到控件清单，可以直接看截图按坐标点")
+    elif name == "desktop_click_text" and ok:
+        out = "已按文字点击「%s」（%s）" % (res.get("clicked") or args.get("text") or "",
+                                          "UI Automation" if res.get("via") == "uia" else "OCR")
+    elif name == "desktop_solo" and ok:
+        out = str(res.get("output") or ("已进入单窗口显示：其它窗口最小化 %s 个，任务栏隐藏 %s 个"
+                                        % (res.get("hidden_windows", 0), res.get("taskbar_hidden", 0))))
     if len(out) > 4000:
         out = out[:4000] + "…"
     summary = out.splitlines()[0][:120] if out else ("已完成" if ok else "操作失败")
@@ -412,6 +456,9 @@ def _tool_desktop(project, cid, name, args):
     if shot_url:
         rr["screenshot_url"] = shot_url
         rr["screenshots"] = [shot_url]
+    data_url = _image_data_url(shot_b64) if shot_b64 else ""
+    if data_url:
+        rr["images_b64"] = [data_url]
     if res.get("downloads"):
         rr["downloads"] = res.get("downloads")
     return rr
@@ -490,35 +537,61 @@ TOOL_DEFS = [
     _fn("search_files", "在当前对话项目目录里搜索文本内容。",
         {"query": _p("搜索关键词"), "max_results": _p("最多结果数", "integer")}, ["query"]),
     _fn("delete_file", "删除文件。", {"filename": _p("文件路径")}, ["filename"]),
+    _fn("desktop_windows", "列出本机当前可见的窗口标题（看有哪些应用在跑）。", {}),
+    _fn("desktop_attach",
+        "接管一个已经在运行的窗口（用户自己开着的软件）。返回 session_id 和窗口里可点的控件清单 elements_text。"
+        "之后用 session_id 或 title 去截图/点击/输入都行；solo=true 会同时进入单窗口沉浸显示。",
+        {"title": _p("窗口标题（可只写一部分）"), "hwnd": _p("窗口句柄", "integer"),
+         "solo": _p("是否只显示这个窗口", "boolean")}),
+    _fn("desktop_screenshot",
+        "截取窗口或桌面并把画面返回给你看（你能直接看到图）。只截某个窗口时传 session_id 或 title/hwnd，"
+        "画面就是这个窗口本身，不含桌面和任务栏。",
+        {"session_id": _p("应用会话 ID"),
+         "title": _p("窗口标题（可只写一部分）"), "hwnd": _p("窗口句柄", "integer"),
+         "scope": _p("window / all / screen"), "solo": _p("截图前先只显示这个窗口", "boolean"),
+         "crop": _p("裁剪区域 [x,y,w,h]"), "trim": _p("是否裁剪纯色边框", "boolean")}),
+    _fn("desktop_click_text",
+        "按文字点按钮，例如 text=“开始新对话”。内部用 UI Automation / OCR 找到控件并点击，点完自动回一张截图。"
+        "要操作图形界面里的按钮优先用这个，不要写 PowerShell 脚本。",
+        {"text": _p("按钮或控件上的文字"), "session_id": _p("应用会话 ID"),
+         "title": _p("窗口标题（可只写一部分）"), "hwnd": _p("窗口句柄", "integer")},
+        ["text"]),
+    _fn("desktop_click",
+        "在窗口内点击，坐标以这个窗口左上角为原点（和截图上看到的像素一致）。",
+        {"x": _p("x 坐标", "number"), "y": _p("y 坐标", "number"),
+         "session_id": _p("应用会话 ID"), "title": _p("窗口标题"),
+         "hwnd": _p("窗口句柄", "integer")}, ["x", "y"]),
+    _fn("desktop_double_click", "在窗口内双击（坐标以窗口左上角为原点）。",
+        {"x": _p("x 坐标", "number"), "y": _p("y 坐标", "number"),
+         "session_id": _p("应用会话 ID"), "title": _p("窗口标题"),
+         "hwnd": _p("窗口句柄", "integer")}, ["x", "y"]),
+    _fn("desktop_type", "向窗口输入文字（支持中文），submit=true 输入后回车。",
+        {"text": _p("要输入的文字"), "submit": _p("输入后回车", "boolean"),
+         "session_id": _p("应用会话 ID"), "title": _p("窗口标题"),
+         "hwnd": _p("窗口句柄", "integer")}, ["text"]),
+    _fn("desktop_key_combo", "按组合键，例如 ctrl+c、ctrl+k、alt+F4。",
+        {"combo": _p("组合键"), "session_id": _p("应用会话 ID"), "title": _p("窗口标题"),
+         "hwnd": _p("窗口句柄", "integer")}, ["combo"]),
+    _fn("desktop_scroll", "在窗口内滚动滚轮，clicks 正数向上、负数向下。",
+        {"clicks": _p("滚轮格数", "number"), "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number"),
+         "session_id": _p("应用会话 ID"), "title": _p("窗口标题")}, ["clicks"]),
+    _fn("desktop_solo",
+        "单窗口沉浸显示：只显示目标窗口，其它窗口最小化、任务栏和桌面图标隐藏，截图也只有这个窗口。"
+        "off=true 恢复原来的桌面。",
+        {"session_id": _p("应用会话 ID"), "title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer"),
+         "off": _p("传 true 表示恢复桌面", "boolean")}),
     _fn("desktop_launch",
-        "在用户本机真实桌面启动应用（如 notepad、explorer、calc、msedge、mspaint），也可传 path 启动任意 EXE；"
-        "返回 session_id，后续 desktop_* 坐标与截图操作使用它。",
+        "在本机启动一个应用（如 notepad、explorer、calc、msedge），也可传 path 启动任意 EXE；返回 session_id。",
         {"app": _p("应用名"), "path": _p("EXE 完整路径"), "args": _p("启动参数（可选）"),
          "cwd": _p("启动目录（可选）")}),
-    _fn("desktop_screenshot", "截取本机桌面或应用窗口并展示给用户。传 session_id 可只截应用窗口；scope 可选 window/all/screen。",
-        {"session_id": _p("应用会话 ID"), "scope": _p("window / all / screen"),
-         "crop": _p("裁剪区域 [x,y,w,h]"), "trim": _p("是否裁剪纯色边框", "boolean")}),
-    _fn("desktop_click", "在应用窗口内点击（坐标相对窗口左上角）。",
-        {"session_id": _p("应用会话 ID"), "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")},
-        ["session_id", "x", "y"]),
-    _fn("desktop_double_click", "在应用窗口内双击。",
-        {"session_id": _p("应用会话 ID"), "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")},
-        ["session_id", "x", "y"]),
-    _fn("desktop_type", "向当前焦点输入文字（支持中文），submit=true 输入后回车。",
-        {"session_id": _p("应用会话 ID"), "text": _p("要输入的文字"),
-         "submit": _p("输入后回车", "boolean")}, ["session_id", "text"]),
-    _fn("desktop_key_combo", "按组合键，例如 ctrl+c、ctrl+s、alt+F4。",
-        {"session_id": _p("应用会话 ID"), "combo": _p("组合键")}, ["session_id", "combo"]),
-    _fn("desktop_scroll", "在应用窗口内滚动滚轮，clicks 正数向上、负数向下。",
-        {"session_id": _p("应用会话 ID"), "clicks": _p("滚轮格数", "number"),
-         "x": _p("x 坐标", "number"), "y": _p("y 坐标", "number")}, ["session_id"]),
-    _fn("desktop_windows", "列出当前桌面上打开的窗口标题。", {}),
-    _fn("desktop_focus", "按标题或句柄把窗口切到前台。",
-        {"session_id": _p("应用会话 ID"), "title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer")}),
-    _fn("desktop_drag", "在应用窗口内从 (x,y) 拖动到 (to_x,to_y)。",
-        {"session_id": _p("应用会话 ID"), "x": _p("起点 x", "number"), "y": _p("起点 y", "number"),
+    _fn("desktop_focus", "把窗口切到前台（按标题或句柄）。",
+        {"title": _p("窗口标题"), "hwnd": _p("窗口句柄", "integer"),
+         "session_id": _p("应用会话 ID")}),
+    _fn("desktop_drag", "在窗口内从 (x,y) 拖动到 (to_x,to_y)。",
+        {"x": _p("起点 x", "number"), "y": _p("起点 y", "number"),
          "to_x": _p("终点 x", "number"), "to_y": _p("终点 y", "number"),
-         "duration": _p("拖动时长秒", "number")}, ["session_id", "x", "y", "to_x", "to_y"]),
+         "session_id": _p("应用会话 ID"), "title": _p("窗口标题")},
+        ["x", "y", "to_x", "to_y"]),
     _fn("upload_file",
         "把文件发到本次对话里供用户下载。只有用户明确要求把文件发给他（例如“发我”“给我文件”“导出来下载”）时才调用；"
         "用户只是让创建、修改、保存到桌面或某个目录、检查内容时不要调用，成品留在磁盘即可。",
@@ -545,7 +618,13 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "- 用户上传的附件目录：%s。\n"
                  "- 终端默认是 Windows PowerShell；只有需要 bash 语法时才传 shell=\"bash\"（Git Bash 可用）。\n"
                  "- 设置桌面壁纸、修改注册表、下载/生成图片、启动程序等可以直接用 terminal_exec 执行 PowerShell，"
-                 "不需要桌面键鼠工具；只有操作没有命令行的图形软件时才用 desktop_* 工具（先 desktop_launch，再 screenshot/click/type）。\n"
+                 "不需要桌面键鼠工具。\n"
+                 "- 要操作图形界面（点按钮、输入、看界面）就用 desktop_* 工具，不要为了点一个按钮去写 PowerShell 脚本、"
+                 "也不要用 SendKeys/UIAutomation 脚本代替：\n"
+                 "  · 用户自己已经在跑的软件：先 desktop_attach（title 写窗口标题的一部分）拿到 session_id 和控件清单；\n"
+                 "  · 点按钮优先 desktop_click_text（text 写按钮上的字），失败再按截图上的坐标 desktop_click；\n"
+                 "  · 每次 desktop_* 都会把这一步的画面直接给你看，你能看到图，照着图判断下一步，别反复空截图；\n"
+                 "  · 要给用户只看一个窗口时用 desktop_solo（其它窗口和任务栏都会藏起来），结束时 desktop_solo off=true 还原。\n"
                  "- 文件：新建/整体覆盖用 write_file，局部修改用 edit_file，查看用 read_file/list_files/search_files。\n"
                  "- 成品按用户要求放到指定位置（桌面、项目目录等）就完成了；只有用户明确要文件发到对话里才用 upload_file，\n"
                  "  自己不要主动上传副本，也不要在回复里汇报上传。\n"
@@ -588,6 +667,39 @@ class LocalRun:
         ev.setdefault("ts", time.time())
         _post_event(self.cid, self.run_id, ev)
 
+    @staticmethod
+    def _trim_images(messages):
+        """只保留最近 MAX_INLINE_IMAGES 张画面，避免上下文无限膨胀。"""
+        img_msgs = [m for m in messages if isinstance(m.get("content"), list)]
+        while len(img_msgs) > MAX_INLINE_IMAGES:
+            old = img_msgs.pop(0)
+            try:
+                messages.remove(old)
+            except ValueError:
+                pass
+
+    @staticmethod
+    def _strip_images(messages):
+        """模型不支持看图时，把带图的消息降级成纯文本。"""
+        for i, m in enumerate(list(messages)):
+            if isinstance(m.get("content"), list):
+                texts = [p.get("text") or "" for p in m["content"] if isinstance(p, dict) and p.get("type") == "text"]
+                keep = "\n".join(t for t in texts if t) or "（这一步的画面已省略）"
+                messages[i] = {"role": m.get("role"), "content": keep}
+
+    def ask(self, messages):
+        try:
+            return _llm_call(self.cid, messages, TOOL_DEFS, self.model, self.thinking,
+                             self.effort, self.stop_event)
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if any(k in msg for k in ("image", "vision", "multimodal", "图片", "不支持图")):
+                self._strip_images(messages)
+                self.emit({"type": "status", "text": "当前模型不支持看图，已改为文字模式继续"})
+                return _llm_call(self.cid, messages, TOOL_DEFS, self.model, self.thinking,
+                                 self.effort, self.stop_event)
+            raise
+
     def run(self):
         try:
             self.emit({"type": "status", "text": "本地电脑正在处理…"})
@@ -604,8 +716,7 @@ class LocalRun:
             for turn in range(MAX_TURNS):
                 if self.stop_event.is_set():
                     return
-                data = _llm_call(self.cid, messages, TOOL_DEFS, self.model, self.thinking,
-                                 self.effort, self.stop_event)
+                data = self.ask(messages)
                 if data is None:
                     return
                 content = str(data.get("content") or "")
@@ -721,6 +832,16 @@ class LocalRun:
                     if not ok:
                         llm_out = "工具执行失败：" + (llm_out or summary)
                     messages.append({"role": "tool", "tool_call_id": call_id, "content": llm_out})
+                    imgs = res.get("images_b64")
+                    if isinstance(imgs, list) and imgs:
+                        parts = [{"type": "text", "text":
+                                  "这是刚才 %s 之后的画面，直接看这张图判断下一步（不要重复截图确认）。" % name}]
+                        for u in imgs:
+                            if isinstance(u, str) and u.startswith("data:"):
+                                parts.append({"type": "image_url", "image_url": {"url": u}})
+                        if len(parts) > 1:
+                            messages.append({"role": "user", "content": parts})
+                            self._trim_images(messages)
             else:
                 final_content = "任务步骤较多，已达到单轮上限；请回复“继续”接着执行。"
 

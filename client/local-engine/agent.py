@@ -406,6 +406,11 @@ class DesktopOps:
         self.lock = threading.RLock()
         self._pg = None
         self._clip = None
+        self._solo = None
+        try:
+            self._enable_dpi()
+        except Exception:
+            pass
 
     def count(self):
         with self.lock:
@@ -521,7 +526,12 @@ class DesktopOps:
         return None
 
     def _shot(self, win=None, crop=None, trim=False):
-        shot = self._shot_raw(win)
+        try:
+            shot = self._shot_raw(win)
+        except Exception:
+            shot = None
+        if not shot and self.os_name == "windows" and win and win.get("hwnd"):
+            shot = self._print_window(win["hwnd"])
         try:
             data, size = shot if isinstance(shot, tuple) else (shot, None)
             if not data:
@@ -564,6 +574,10 @@ class DesktopOps:
             out = self._capture_file(lambda p: ["scrot", "-o", p], None)
             if out:
                 return out
+        if win and win.get("hwnd"):
+            shot = self._print_window(win["hwnd"])
+            if shot:
+                return shot
         self._hide_agent_windows()
         pg = self._load()
         from io import BytesIO
@@ -703,6 +717,8 @@ class DesktopOps:
                 pass
 
     def _result(self, action, sid, shot, extra=None, win=None):
+        if not shot or not isinstance(shot, tuple) or not shot[0]:
+            shot = ("", (0, 0))
         out = {"ok": True, "action": action, "session_id": sid,
                "screenshot_b64": shot[0], "screen": [shot[1][0], shot[1][1]],
                "windows": self._windows()[:20], "sessions": self.count()}
@@ -714,9 +730,551 @@ class DesktopOps:
                 out["elements"] = elements
         except Exception:
             pass
+        if not shot[0]:
+            out["screenshot_error"] = "这一屏没抓到图（远程桌面断开、锁屏或窗口最小化时会这样）"
         if extra:
             out.update(extra)
         return out
+
+    # ---------------------------------------------------------------- 原生窗口能力
+    def _enable_dpi(self):
+        """让进程按物理像素工作，截图坐标与鼠标坐标一致（高分屏下不点偏）。"""
+        if self.os_name != "windows" or getattr(self, "_dpi_ok", False):
+            return
+        self._dpi_ok = True
+        try:
+            import ctypes
+            try:
+                ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)        # PER_MONITOR_AWARE_V2
+            except Exception:
+                try:
+                    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                except Exception:
+                    ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    def _w32(self):
+        """声明 Win32 句柄类型（64 位下不写 restype 会把句柄截断，导致点击/截图全失败）。"""
+        import ctypes
+        from ctypes import wintypes
+        if getattr(self, "_w32_ok", False):
+            return ctypes.windll.user32, ctypes.windll.gdi32
+        U = ctypes.windll.user32
+        G = ctypes.windll.gdi32
+        V = ctypes.c_void_p
+        U.GetForegroundWindow.restype = V
+        U.FindWindowW.restype = V
+        U.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        U.GetWindowDC.restype = V
+        U.GetWindowDC.argtypes = [V]
+        U.ReleaseDC.argtypes = [V, V]
+        U.PrintWindow.argtypes = [V, V, wintypes.UINT]
+        U.PrintWindow.restype = wintypes.BOOL
+        U.SetForegroundWindow.argtypes = [V]
+        U.SetForegroundWindow.restype = wintypes.BOOL
+        U.BringWindowToTop.argtypes = [V]
+        U.ShowWindow.argtypes = [V, ctypes.c_int]
+        U.IsIconic.argtypes = [V]
+        U.IsWindowVisible.argtypes = [V]
+        U.GetWindowRect.argtypes = [V, ctypes.POINTER(wintypes.RECT)]
+        U.GetWindowTextW.argtypes = [V, wintypes.LPWSTR, ctypes.c_int]
+        U.GetClassNameW.argtypes = [V, wintypes.LPWSTR, ctypes.c_int]
+        U.GetWindowThreadProcessId.argtypes = [V, ctypes.POINTER(wintypes.DWORD)]
+        U.GetWindowThreadProcessId.restype = wintypes.DWORD
+        U.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        U.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        U.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        G.CreateCompatibleDC.restype = V
+        G.CreateCompatibleDC.argtypes = [V]
+        G.CreateCompatibleBitmap.restype = V
+        G.CreateCompatibleBitmap.argtypes = [V, ctypes.c_int, ctypes.c_int]
+        G.SelectObject.restype = V
+        G.SelectObject.argtypes = [V, V]
+        G.GetDIBits.argtypes = [V, V, wintypes.UINT, wintypes.UINT, V, ctypes.c_void_p, wintypes.UINT]
+        G.DeleteObject.argtypes = [V]
+        G.DeleteDC.argtypes = [V]
+        self._w32_ok = True
+        return U, G
+
+    def _enum_windows(self):
+        """枚举可见顶层窗口：[{hwnd, title, cls, x, y, w, h, min}]"""
+        import ctypes
+        from ctypes import wintypes
+        U, _ = self._w32()
+        out = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            try:
+                h = int(hwnd or 0)
+                if not h or not U.IsWindowVisible(h):
+                    return True
+                buf = ctypes.create_unicode_buffer(512)
+                U.GetWindowTextW(h, buf, 512)
+                title = buf.value or ""
+                cbuf = ctypes.create_unicode_buffer(256)
+                U.GetClassNameW(h, cbuf, 256)
+                cls = cbuf.value or ""
+                if not title or cls in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                    return True
+                rect = wintypes.RECT()
+                U.GetWindowRect(h, ctypes.byref(rect))
+                w = rect.right - rect.left
+                hh = rect.bottom - rect.top
+                if w < 40 or hh < 30:
+                    return True
+                out.append({"hwnd": h, "title": title, "cls": cls,
+                            "x": rect.left, "y": rect.top, "w": w, "h": hh,
+                            "min": bool(U.IsIconic(h))})
+            except Exception:
+                pass
+            return True
+
+        try:
+            U.EnumWindows(WNDENUMPROC(_cb), 0)
+        except Exception:
+            pass
+        return out
+
+    def _find_hwnd(self, title=None, hwnd=None):
+        try:
+            if hwnd:
+                return int(hwnd)
+        except Exception:
+            pass
+        t = (str(title or "")).strip().lower()
+        if not t or self.os_name != "windows":
+            return 0
+        wins = self._enum_windows()
+        for w in wins:
+            if t == (w["title"] or "").strip().lower():
+                return w["hwnd"]
+        for w in wins:
+            if t in (w["title"] or "").lower():
+                return w["hwnd"]
+        return 0
+
+    def _win_rect(self, hwnd):
+        import ctypes
+        from ctypes import wintypes
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return None
+        if not h:
+            return None
+        U, _ = self._w32()
+        try:
+            rect = wintypes.RECT()
+            U.GetWindowRect(h, ctypes.byref(rect))
+            buf = ctypes.create_unicode_buffer(512)
+            U.GetWindowTextW(h, buf, 512)
+            return {"hwnd": h, "title": buf.value or "",
+                    "x": rect.left, "y": rect.top,
+                    "w": max(1, rect.right - rect.left), "h": max(1, rect.bottom - rect.top)}
+        except Exception:
+            return None
+
+    def _front(self, hwnd):
+        """把窗口真正切到前台（含最小化恢复）。"""
+        import ctypes
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return False
+        if not h:
+            return False
+        U, _ = self._w32()
+        try:
+            self._enable_dpi()
+            if U.IsIconic(h):
+                U.ShowWindow(h, 9)      # SW_RESTORE
+                time.sleep(0.25)
+            if int(U.GetForegroundWindow() or 0) == h:
+                return True
+            ok = False
+            try:
+                fg = int(U.GetForegroundWindow() or 0)
+                tid_fg = U.GetWindowThreadProcessId(fg, None)
+                tid_me = ctypes.windll.kernel32.GetCurrentThreadId()
+                U.AttachThreadInput(tid_me, tid_fg, True)
+                U.BringWindowToTop(h)
+                ok = bool(U.SetForegroundWindow(h))
+                U.AttachThreadInput(tid_me, tid_fg, False)
+            except Exception:
+                ok = bool(U.SetForegroundWindow(h))
+            time.sleep(0.25)
+            return bool(ok) or int(U.GetForegroundWindow() or 0) == h
+        except Exception:
+            return False
+
+    def _print_window(self, hwnd):
+        """只截这一个窗口（PrintWindow，被遮挡也能截到），返回 (b64, (w,h))。"""
+        import ctypes
+        from ctypes import wintypes
+        from io import BytesIO
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return None
+        if not h:
+            return None
+        self._enable_dpi()
+        U, G = self._w32()
+        hdc = mdc = bmp = None
+        try:
+            rect = wintypes.RECT()
+            U.GetWindowRect(h, ctypes.byref(rect))
+            w = max(1, rect.right - rect.left)
+            hh = max(1, rect.bottom - rect.top)
+            if w > 8000 or hh > 8000:
+                return None
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                            ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                            ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                            ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                            ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                            ("biClrImportant", wintypes.DWORD)]
+
+            class BITMAPINFO(ctypes.Structure):
+                _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+            hdc = U.GetWindowDC(h)
+            mdc = G.CreateCompatibleDC(hdc)
+            bmp = G.CreateCompatibleBitmap(hdc, w, hh)
+            if not hdc or not mdc or not bmp:
+                return None
+            G.SelectObject(mdc, bmp)
+            printed = U.PrintWindow(h, mdc, 2)   # PW_RENDERFULLCONTENT
+            bi = BITMAPINFO()
+            bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bi.bmiHeader.biWidth = w
+            bi.bmiHeader.biHeight = -hh
+            bi.bmiHeader.biPlanes = 1
+            bi.bmiHeader.biBitCount = 32
+            bi.bmiHeader.biCompression = 0
+            buf = ctypes.create_string_buffer(w * hh * 4)
+            got = G.GetDIBits(mdc, bmp, 0, hh, ctypes.cast(buf, ctypes.c_void_p),
+                              ctypes.byref(bi), 0)
+            if not printed or not got:
+                return None
+            img = Image.frombuffer("RGB", (w, hh), buf, "raw", "BGRX", 0, 1)
+            if not img.getbbox():
+                return None
+            b = BytesIO()
+            img.save(b, format="PNG")
+            return base64.b64encode(b.getvalue()).decode("ascii"), img.size
+        except Exception:
+            return None
+        finally:
+            try:
+                if bmp:
+                    G.DeleteObject(bmp)
+                if mdc:
+                    G.DeleteDC(mdc)
+                if hdc:
+                    U.ReleaseDC(h, hdc)
+            except Exception:
+                pass
+
+    def _click_abs(self, x, y, double=False, button="left"):
+        U, _ = self._w32()
+        try:
+            U.SetCursorPos(int(x), int(y))
+            time.sleep(0.12)
+            down = 0x0002 if button == "left" else 0x0008
+            up = 0x0004 if button == "left" else 0x0010
+            U.mouse_event(down, 0, 0, 0, None)
+            U.mouse_event(up, 0, 0, 0, None)
+            if double:
+                time.sleep(0.09)
+                U.mouse_event(down, 0, 0, 0, None)
+                U.mouse_event(up, 0, 0, 0, None)
+            return True
+        except Exception:
+            return False
+
+    def _uia(self):
+        if getattr(self, "_uia_tried", False):
+            return getattr(self, "_uia_obj", None)
+        self._uia_tried = True
+        self._uia_obj = None
+        if self.os_name != "windows":
+            return None
+        try:
+            import comtypes.client
+            comtypes.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen.UIAutomationClient import CUIAutomation, IUIAutomation
+            self._uia_obj = comtypes.client.CreateObject(CUIAutomation, interface=IUIAutomation)
+        except Exception:
+            self._uia_obj = None
+        return self._uia_obj
+
+    def _uia_scan(self, hwnd, limit=80):
+        """用 UI Automation 读出窗口里可点的控件（名称+位置），不依赖 OCR 和脚本。"""
+        uia = self._uia()
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return []
+        if not uia or not h:
+            return []
+        try:
+            from comtypes.gen import UIAutomationClient as UIA
+            root = uia.ElementFromHandle(h)
+            if not root:
+                return []
+            nodes = root.FindAll(UIA.TreeScope_Descendants, uia.CreateTrueCondition())
+            if not nodes:
+                return []
+            out = []
+            n = min(int(nodes.Length or 0), 500)
+            for i in range(n):
+                try:
+                    el = nodes.GetElement(i)
+                    if not el:
+                        continue
+                    name = (el.CurrentName or "").strip()
+                    if not name or len(name) > 60:
+                        continue
+                    r = el.CurrentBoundingRectangle
+                    w = int(r.right - r.left)
+                    hh = int(r.bottom - r.top)
+                    if w < 6 or hh < 6:
+                        continue
+                    out.append({"text": name, "type": int(el.CurrentControlType),
+                                "x": int(r.left), "y": int(r.top), "w": w, "h": hh,
+                                "cx": int(r.left + w / 2), "cy": int(r.top + hh / 2)})
+                    if len(out) >= limit:
+                        break
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return []
+
+    def _uia_click(self, hwnd, text):
+        uia = self._uia()
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return False
+        want = (text or "").strip().lower()
+        if not uia or not h or not want:
+            return False
+        try:
+            from comtypes.gen import UIAutomationClient as UIA
+            root = uia.ElementFromHandle(h)
+            if not root:
+                return False
+            nodes = root.FindAll(UIA.TreeScope_Descendants, uia.CreateTrueCondition())
+            best = None
+            n = min(int(nodes.Length or 0), 800)
+            for i in range(n):
+                try:
+                    el = nodes.GetElement(i)
+                    name = (el.CurrentName or "").strip()
+                    if not name:
+                        continue
+                    low = name.lower()
+                    if want == low:
+                        score = 0
+                    elif want in low:
+                        score = 1
+                    elif low in want:
+                        score = 2
+                    else:
+                        continue
+                    r = el.CurrentBoundingRectangle
+                    w = int(r.right - r.left)
+                    hh = int(r.bottom - r.top)
+                    if w < 4 or hh < 4:
+                        continue
+                    cand = (score, len(name), int(r.left + w / 2), int(r.top + hh / 2), name)
+                    if best is None or cand[:3] < best[:3]:
+                        best = cand
+                except Exception:
+                    continue
+            if not best:
+                return False
+            self._click_abs(best[2], best[3])
+            return True
+        except Exception:
+            return False
+
+    def _solo_hide_others(self, hwnd):
+        """沉浸显示：最小化其它窗口，藏掉任务栏。"""
+        if self.os_name != "windows":
+            return {}
+        U, _ = self._w32()
+        try:
+            keep = int(hwnd or 0)
+        except Exception:
+            keep = 0
+        hidden = []
+        for w in self._enum_windows():
+            if w["hwnd"] == keep:
+                continue
+            low = w["title"].lower()
+            if any(x in low for x in ("hosted-compute-agent", "hostedcomputeagent")):
+                continue
+            try:
+                if not w["min"]:
+                    U.ShowWindow(w["hwnd"], 6)   # SW_MINIMIZE
+                    hidden.append(w["hwnd"])
+            except Exception:
+                pass
+        tray = []
+        for cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            try:
+                th = U.FindWindowW(cls, None)
+                if th:
+                    U.ShowWindow(int(th), 0)     # SW_HIDE
+                    tray.append(int(th))
+            except Exception:
+                pass
+        self._solo = {"hidden": hidden, "tray": tray}
+        return {"minimized": len(hidden), "taskbar_hidden": len(tray)}
+
+    def _solo_restore(self):
+        if self.os_name != "windows":
+            return {}
+        st = getattr(self, "_solo", None)
+        if not st:
+            return {"restored": 0}
+        U, _ = self._w32()
+        n = 0
+        for h in st.get("hidden", []):
+            try:
+                U.ShowWindow(h, 4)   # SW_SHOWNOACTIVATE
+                n += 1
+            except Exception:
+                pass
+        for h in st.get("tray", []):
+            try:
+                U.ShowWindow(h, 5)   # SW_SHOW
+            except Exception:
+                pass
+        self._solo = None
+        return {"restored": n}
+
+    def _target_win(self, params):
+        """把 session_id / hwnd / title 统一解析成一个窗口，并把它切到前台。"""
+        sid = params.get("session_id")
+        win = self._get_window(sid)
+        if self.os_name != "windows":
+            return sid, (win or self._active_window())
+        title = str(params.get("title") or "").strip()
+        hwnd = params.get("hwnd")
+        if title or hwnd:
+            h = self._find_hwnd(title, hwnd)
+            if h:
+                self._front(h)
+                win = self._win_rect(h) or win
+                if sid:
+                    with self.lock:
+                        s = self.sessions.get(sid)
+                        if s:
+                            s["window"] = win
+        if win and win.get("hwnd"):
+            self._front(win["hwnd"])
+            fresh = self._win_rect(win["hwnd"])
+            if fresh:
+                win = fresh
+        if not win:
+            aw = self._active_window()
+            if aw:
+                hwnd_a = self._find_hwnd(aw.get("title"))
+                win = self._win_rect(hwnd_a) if hwnd_a else aw
+        return sid, win
+
+    def attach(self, params):
+        """接管一个已经在运行的窗口（不用自己 launch），返回 session 与可点控件。"""
+        if self.os_name != "windows":
+            win = self._active_window()
+            sid = "d_" + uuid.uuid4().hex[:12]
+            with self.lock:
+                self.sessions[sid] = {"created": time.time(), "app": "attach", "window": win}
+            return self._result("desktop_attach", sid, self._shot(win), win=win)
+        hwnd = self._find_hwnd(params.get("title"), params.get("hwnd"))
+        if not hwnd:
+            return {"ok": False, "error": "没找到这个窗口，先 desktop_windows 看当前窗口标题"}
+        if params.get("solo"):
+            self._solo_hide_others(hwnd)
+        self._front(hwnd)
+        win = self._win_rect(hwnd)
+        sid = "d_" + uuid.uuid4().hex[:12]
+        with self.lock:
+            self.sessions[sid] = {"created": time.time(), "app": "attach", "window": win}
+        shot = self._shot(win)
+        els = self._uia_scan(hwnd)
+        extra = {}
+        if els:
+            extra["elements"] = els
+            extra["elements_text"] = "\n".join(
+                "%d. %s（中心 %d,%d）" % (i, e["text"], e["cx"], e["cy"])
+                for i, e in enumerate(els[:60]))
+        return self._result("desktop_attach", sid, shot, extra, win=win)
+
+    def click_text(self, params):
+        """按文字点按钮：先 UI Automation，再 OCR 兜底。"""
+        sid, win = self._target_win(params)
+        hwnd = (win or {}).get("hwnd", 0)
+        text = str(params.get("text") or "").strip()
+        if not text:
+            return {"ok": False, "error": "text 不能为空，例如“开始新对话”"}
+        used = ""
+        if self.os_name == "windows" and self._uia_click(hwnd, text):
+            used = "uia"
+        elif self.os_name == "windows" and hwnd:
+            shot = self._shot(win)
+            els = self._ocr_elements((shot or ("", None))[0]) if shot else []
+            want = text.lower()
+            hit = None
+            for e in els:
+                if want in (e.get("text") or "").lower():
+                    hit = e
+                    break
+            if hit:
+                self._front(hwnd)
+                self._click_abs(hit["cx"], hit["cy"])
+                used = "ocr"
+        if not used:
+            return {"ok": False, "session_id": sid or "",
+                    "error": "没找到包含“%s”的可点控件，可以 desktop_attach 看控件清单再按坐标点" % text}
+        time.sleep(0.7)
+        if self.os_name == "windows" and hwnd:
+            self._front(hwnd)
+            win = self._win_rect(hwnd) or win
+        return self._result("desktop_click_text", sid, self._shot(win),
+                            {"clicked": text, "via": used}, win=win)
+
+    def solo(self, params):
+        """只显示一个窗口：其它窗口最小化、任务栏隐藏；off=true 恢复。"""
+        off = str(params.get("off") or "").lower() in ("1", "true", "yes", "on")
+        if off:
+            info = self._solo_restore()
+            return {"ok": True, "action": "desktop_solo",
+                    "output": "已恢复桌面（还原 %d 个窗口）" % info.get("restored", 0)}
+        sid, win = self._target_win(params)
+        hwnd = (win or {}).get("hwnd")
+        if self.os_name != "windows":
+            return {"ok": False, "error": "单窗口显示只在 Windows 本机可用"}
+        if not hwnd:
+            return {"ok": False, "error": "先 desktop_attach 指定要显示的窗口"}
+        info = self._solo_hide_others(hwnd)
+        self._front(hwnd)
+        win = self._win_rect(hwnd) or win
+        return self._result("desktop_solo", sid, self._shot(win),
+                            {"hidden_windows": info.get("minimized", 0),
+                             "taskbar_hidden": info.get("taskbar_hidden", 0)}, win=win)
 
     def launch(self, params):
         app = str(params.get("app") or "").strip().lower()
@@ -765,7 +1323,15 @@ class DesktopOps:
 
     def screenshot(self, params):
         sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        win = self._get_window(sid)
+        if not win and self.os_name == "windows":
+            h = self._find_hwnd(params.get("title"), params.get("hwnd"))
+            if h:
+                win = self._win_rect(h)
+        if not win:
+            win = self._active_window()
+        if win and params.get("solo"):
+            self._solo_hide_others(win.get("hwnd"))
         if sid and win:
             with self.lock:
                 s = self.sessions.get(sid)
@@ -775,10 +1341,13 @@ class DesktopOps:
         return self._result("desktop_screenshot", sid or "d_desktop", shot, win=win)
 
     def click(self, params):
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         x = float(params.get("x") or 0)
         y = float(params.get("y") or 0)
+        if self.os_name == "windows" and win:
+            self._click_abs(int(win["x"] + x), int(win["y"] + y))
+            time.sleep(0.5)
+            return self._result("desktop_click", sid, self._shot(win), win=win)
         if self.os_name != "windows" and win and win.get("id"):
             # X11 下用 xdotool 的窗口相对坐标点击，避免窗口边框/绝对坐标偏差
             env = self._env_display()
@@ -803,8 +1372,7 @@ class DesktopOps:
 
     def drag(self, params):
         """应用内滑动/拖拽（滚动条、滑块、拖拽排序）。"""
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         pg = self._load()
         x1 = float(params.get("x") or 0); y1 = float(params.get("y") or 0)
         x2 = float(params.get("to_x") if params.get("to_x") is not None else x1 + 200)
@@ -823,8 +1391,7 @@ class DesktopOps:
 
     def scroll(self, params):
         """应用内滚动滚轮（正数向上、负数向下）。"""
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         pg = self._load()
         clicks = int(params.get("clicks") or params.get("dy") or -5)
         if params.get("x") is not None:
@@ -835,8 +1402,12 @@ class DesktopOps:
         return self._result("desktop_scroll", sid, self._shot(win), win=win)
 
     def double_click(self, params):
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
+        if self.os_name == "windows" and win:
+            self._click_abs(int(win["x"] + float(params.get("x") or 0)),
+                            int(win["y"] + float(params.get("y") or 0)), double=True)
+            time.sleep(0.45)
+            return self._result("desktop_double_click", sid, self._shot(win), win=win)
         pg = self._load()
         ax, ay = self._abs(win, params.get("x") or 0, params.get("y") or 0)
         pg.doubleClick(ax, ay, interval=0.12)
@@ -845,8 +1416,7 @@ class DesktopOps:
 
     def key_combo(self, params):
         """组合键，如 ctrl+c、ctrl+shift+t、alt+F4。"""
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         combo = str(params.get("combo") or params.get("key") or "").strip()
         if not combo:
             return {"ok": False, "error": "combo 不能为空，例如 ctrl+c"}
@@ -857,8 +1427,7 @@ class DesktopOps:
         return self._result("desktop_key_combo", sid, self._shot(win), {"combo": combo}, win=win)
 
     def type_text(self, params):
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         text = str(params.get("text") or "")
         if not text:
             return {"ok": False, "error": "text 不能为空", "sessions": self.count()}
@@ -890,8 +1459,7 @@ class DesktopOps:
         return self._result("desktop_type", sid, self._shot(win), win=win)
 
     def key(self, params):
-        sid = params.get("session_id")
-        win = self._get_window(sid) or self._active_window()
+        sid, win = self._target_win(params)
         key = str(params.get("key") or "enter").strip()
         sent = False
         if self.os_name != "windows" and win and win.get("id"):
@@ -916,6 +1484,21 @@ class DesktopOps:
     def focus(self, params):
         title = str(params.get("title") or "").strip()
         sid = params.get("session_id")
+        hwnd = 0
+        if self.os_name == "windows":
+            hwnd = self._find_hwnd(title, params.get("hwnd"))
+            if hwnd:
+                self._front(hwnd)
+                time.sleep(0.3)
+                win = self._win_rect(hwnd)
+                if sid and win:
+                    with self.lock:
+                        s = self.sessions.get(sid)
+                        if s:
+                            s["window"] = win
+                return self._result("desktop_focus", sid, self._shot(win),
+                                    {"title": title, "hwnd": hwnd, "front": True}, win=win)
+            return {"ok": False, "error": "没找到标题包含“%s”的窗口" % title, "session_id": sid or ""}
         self._focus(title)
         time.sleep(0.5)
         win = self._active_window()
@@ -936,6 +1519,8 @@ class DesktopOps:
                     "desktop_focus": self.focus, "desktop_drag": self.drag,
                     "desktop_scroll": self.scroll, "desktop_double_click": self.double_click,
                     "desktop_key_combo": self.key_combo,
+                    "desktop_attach": self.attach, "desktop_click_text": self.click_text,
+                    "desktop_solo": self.solo,
                 }.get(action)
                 if not fn:
                     return {"ok": False, "error": "不支持的应用工具动作: %s" % action, "sessions": self.count()}

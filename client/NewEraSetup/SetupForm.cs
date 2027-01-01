@@ -441,7 +441,7 @@ namespace NewEraSetup
             {
                 using var un = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\NewEraAI");
                 un.SetValue("DisplayName", "新启年 AI 本地电脑客户端");
-                un.SetValue("DisplayVersion", "2.1.0");
+                un.SetValue("DisplayVersion", "2.2.0");
                 un.SetValue("Publisher", "新启年工作室");
                 un.SetValue("DisplayIcon", exe + ",0");
                 un.SetValue("InstallLocation", dir);
