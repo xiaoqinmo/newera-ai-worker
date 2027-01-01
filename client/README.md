@@ -1,5 +1,12 @@
 # 新启年 AI 本地电脑客户端 v2
 
+## 2.2.4 更新
+
+- 本地引擎补齐工具：`browser_verify`、`browser_swipe`、`desktop_key`、`view_image`、`list_uploads`、`read_upload`、`view_upload_image`、`extract_upload`、`ask_user`、`design_guide`、`create_docx`、`create_pptx`、`create_xlsx`（内置 python-docx/python-pptx/XlsxWriter/lxml），并按用户要求**不加** `read_all_files`、`publish_file`。
+- 主站桥接工具（本地引擎调用主站，定义从主站拉取）：`web_search`、`sso_info`、`dns_*`、`cdn_*`（`cdn_deploy` 需要用户确认面板点允许）、`mail_*`、`api_*`、`seven_*`、`mozhu_*`；`cdn_pull`、`mozhu_upload_image` 仅云端。
+- 主站新增接口：`GET /api/local/runtime/tool_defs`、`POST /api/local/runtime/tool`、`GET /api/local/runtime/answer`；`/api/local/runtime/event` 会登记本地设备的 `ask_user` / `question` 为待回答问题，任务结束清理。
+- 文件交付：`upload_file` 仍上传云端（附本机路径）；Windows 客户端里点卡片“打开所在文件夹”直接在本机资源管理器打开文件所在目录，本机没有该文件时自动回退云端下载；网页端照常云端下载（`app.js` + `MainForm.cs` WebMessageReceived）。
+
 ## 这一版是什么
 
 - 客户端主界面直接内嵌新版网页版 `/chat` 聊天界面：`index.html`、`app.js`、样式、图标、xterm 等全部从安装目录 `ui\` 本地读取（经 WebView2 `WebResourceRequested` 拦截 `/chat` 与 `/static/*`），启动不等待远程页面；API、SSE、WebSocket、SSO 仍直连 `https://ai.newera2625.top`，所以网页版和客户端的登录态、会话、消息记录是同一份。

@@ -2466,9 +2466,154 @@ async def api_local_runtime_event(request: Request):
     ev = body.get("event")
     if not isinstance(ev, dict):
         raise HTTPException(400, "事件格式错误")
+    _register_local_question(cid, ev)
     import local_runtime_server as _lrs
     ok = _lrs.push_event(cid, ev)
     return {"ok": ok}
+
+
+# 本地电脑等待用户回答：客户端 emit 的 ask_user 工具调用 / question 事件在这里登记成待回答的问题，
+# 前端提交的回答走现有的 /api/agents/conversations/{cid}/answer 写进同一条记录，本地客户端再轮询取走。
+def _register_local_question(cid, ev):
+    if not cid or not isinstance(ev, dict):
+        return
+    et = str(ev.get("type") or "")
+    question, options, kind, tool, allow_all = "", [], "", "", False
+    if et == "tool_call" and str(ev.get("name") or "") == "ask_user":
+        a = ev.get("args") if isinstance(ev.get("args"), dict) else {}
+        question = str(a.get("question") or "").strip()
+        options = [str(o) for o in (a.get("options") or [])][:5]
+        tool = "ask_user"
+    elif et == "question":
+        question = str(ev.get("question") or "").strip()
+        options = [str(o) for o in (ev.get("options") or [])][:5]
+        kind = str(ev.get("kind") or "")
+        tool = str(ev.get("tool") or "")
+        allow_all = bool(ev.get("allow_all"))
+    if not question:
+        return
+    if kind == "permission":
+        # 本地电脑不走云端的权限门，这种确认面板只给用户点选项用
+        kind = ""
+        allow_all = False
+    try:
+        agent_engine.USER_QUESTIONS[cid] = {
+            "question": question, "options": options, "answered": False, "answer": "",
+            "event": asyncio.Event(), "kind": kind, "tool": tool,
+            "allow_all": allow_all, "local_device": True,
+        }
+    except Exception as e:
+        print("[local-question] register failed: %s" % str(e)[:120], flush=True)
+
+
+# ---------------- 本地电脑调用主站工具：联网搜索 / SSO 资料 / 新启年生态工具 ----------------
+_LOCAL_SERVER_TOOL_PREFIXES = ("dns_", "cdn_", "mail_", "api_", "seven_", "mozhu_")
+_LOCAL_SERVER_TOOL_SKIP = {"cdn_pull", "mozhu_upload_image"}
+
+
+def _local_server_tool_defs():
+    out = []
+    for d in (getattr(tools, "TOOL_DEFS", None) or []):
+        fn = d.get("function") if isinstance(d, dict) else None
+        n = str((fn or {}).get("name") or "")
+        if n in ("web_search", "sso_info"):
+            out.append(d)
+        elif n.startswith(_LOCAL_SERVER_TOOL_PREFIXES) and n not in _LOCAL_SERVER_TOOL_SKIP:
+            out.append(d)
+    return out
+
+
+def _local_ui_sources(payload, limit=8):
+    out = []
+    if not isinstance(payload, dict):
+        return out
+    srcs = payload.get("sources")
+    if not isinstance(srcs, list) or not srcs:
+        srcs = payload.get("results") or []
+    for x in srcs[:limit]:
+        if not isinstance(x, dict) or not x.get("url"):
+            continue
+        item = {k: x.get(k) for k in ("platform", "title", "url", "name", "logo", "content", "fetched")
+                if x.get(k) not in (None, "")}
+        out.append(item)
+    return out
+
+
+@app.get("/api/local/runtime/tool_defs")
+async def api_local_runtime_tool_defs(request: Request):
+    _local_device_from_request(request)
+    return {"ok": True, "tools": _local_server_tool_defs()}
+
+
+@app.post("/api/local/runtime/tool")
+async def api_local_runtime_tool(request: Request):
+    """本地电脑调用主站工具：web_search / sso_info / design_guide / 新启年生态工具（DNS、CDN、邮箱、API、SevenEndpoint、墨竹）。"""
+    row = _local_device_from_request(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "请求格式错误")
+    body = body if isinstance(body, dict) else {}
+    name = str(body.get("name") or "").strip()
+    args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    if name == "design_guide":
+        text = (str(getattr(agent_engine, "CODE_UI_RULES", "")) + "\n\n"
+                + str(getattr(agent_engine, "ENGINEERING_RULES", ""))).strip()
+        return {"ok": True, "summary": "已读取页面设计规范", "output": text}
+    allowed = {d["function"]["name"] for d in _local_server_tool_defs()}
+    if name not in allowed:
+        raise HTTPException(400, "该工具不支持本地电脑调用")
+    cid = str(body.get("cid") or "")
+    if cid and not store.get_conversation(cid, row["username"]):
+        cid = ""
+    if name == "cdn_deploy":
+        # 部署到用户 CDN 站点前必须拿到用户确认：客户端先弹确认面板，用户点允许后带 confirmed=true 再调用
+        if not bool(body.get("confirmed")) or not cid:
+            return {"ok": False, "summary": "部署到新启年 CDN 需要用户确认",
+                    "output": "还没有得到用户确认，没有执行部署。", "error": "需要用户确认"}
+        try:
+            tools.DEPLOY_CONSENT.add(cid)
+        except Exception:
+            pass
+    try:
+        res = await tools.execute_tool(name, args, row["username"], cid)
+    except Exception as e:
+        return {"ok": False, "summary": "%s 调用失败" % name, "output": "",
+                "error": (str(e) or e.__class__.__name__)[:300]}
+    res = res if isinstance(res, dict) else {}
+    out = str(res.get("output") or "")
+    if len(out) > 30000:
+        out = out[:30000] + "\n…（输出已截断）"
+    rr = {"ok": bool(res.get("ok")), "summary": str(res.get("summary") or "")[:300], "output": out}
+    if not rr["ok"]:
+        rr["error"] = str(res.get("error") or rr["summary"] or "调用失败")[:400]
+    if name == "web_search":
+        srcs = _local_ui_sources(res.get("payload"))
+        if srcs:
+            rr["sources"] = srcs
+    return rr
+
+
+@app.get("/api/local/runtime/answer")
+async def api_local_runtime_answer(request: Request):
+    """本地电脑轮询：用户在网页/客户端回答完 ask_user / 确认面板的问题后，把回答取走。"""
+    _local_device_from_request(request)
+    cid = str(request.query_params.get("cid") or "")
+    if not cid:
+        raise HTTPException(400, "缺少 cid")
+    q = agent_engine.USER_QUESTIONS.get(cid)
+    if not q or not q.get("local_device"):
+        return {"ok": True, "answered": False, "gone": True}
+    if not q.get("answered"):
+        return {"ok": True, "answered": False, "gone": False}
+    agent_engine.USER_QUESTIONS.pop(cid, None)
+    answer = str(q.get("answer") or "").strip()
+    try:
+        if answer and not answer.startswith("（用户未回答"):
+            store.add_qa(cid, str(q.get("question") or ""), answer)
+    except Exception:
+        pass
+    return {"ok": True, "answered": True, "answer": answer, "gone": False}
 
 
 @app.post("/api/local/runtime/shot")

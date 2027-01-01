@@ -332,6 +332,46 @@ namespace NewEraAI
                     }
                     catch { }
                 };
+
+                // 页面里点击本地电脑任务交付的文件卡片（“打开所在文件夹”）时：
+                // 文件就在这台电脑上就直接用资源管理器打开它所在的文件夹；本机找不到就回复 ok=false，页面自动回退为云端下载
+                cw.WebMessageReceived += (s, e) =>
+                {
+                    try
+                    {
+                        var raw = e.WebMessageAsJson;
+                        var node = JsonNode.Parse(raw) as JsonObject;
+                        var type = node != null ? (string)(node["type"] ?? "") : "";
+                        if (type != "open-local-folder") return;
+                        var path = node != null ? (string)(node["path"] ?? "") : "";
+                        bool ok = false;
+                        try
+                        {
+                            if (!string.IsNullOrEmpty(path))
+                            {
+                                if (System.IO.File.Exists(path))
+                                {
+                                    Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = false });
+                                    ok = true;
+                                }
+                                else if (System.IO.Directory.Exists(path))
+                                {
+                                    Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = false });
+                                    ok = true;
+                                }
+                            }
+                        }
+                        catch { ok = false; }
+                        var reply = new JsonObject
+                        {
+                            ["type"] = "local-folder-result",
+                            ["path"] = path ?? "",
+                            ["ok"] = ok,
+                        };
+                        cw.PostWebMessageAsJson(reply.ToJsonString());
+                    }
+                    catch (Exception ex) { _svc.Log("webmessage failed: " + ex.Message); }
+                };
                 cw.NavigationCompleted += (s, e) =>
                 {
                     _svc.Log("webview navigation completed, success=" + e.IsSuccess + " status=" + e.WebErrorStatus);

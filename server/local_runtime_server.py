@@ -181,4 +181,11 @@ async def run_local_work_agent(cid, username, device, title, message, message_fo
         except Exception:
             pass
     finally:
+        # 本地任务结束时清掉还没回答的问题登记，避免用户之后点旧的提问面板还写到已结束的任务上
+        try:
+            _q_end = ae.USER_QUESTIONS.get(cid)
+            if isinstance(_q_end, dict) and _q_end.get("local_device"):
+                ae.USER_QUESTIONS.pop(cid, None)
+        except Exception:
+            pass
         unregister(cid)
