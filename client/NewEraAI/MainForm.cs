@@ -9,21 +9,26 @@ using Microsoft.Web.WebView2.WinForms;
 namespace NewEraAI
 {
     /// <summary>
-    /// 新版客户端主窗口：完整内嵌网页版聊天界面（本地 HTML/CSS/JS 打包进 EXE，按需从本地读取），
-    /// 登录态、会话记录、SSE 事件直接和主站同步；选“本地电脑”的任务由本机内置引擎直接执行。
+    /// 客户端主窗口：未登录显示登录页（点按钮用系统默认浏览器打开 SSO），
+    /// 登录完成后把登录态写入内嵌 WebView2，用打包在本地的网页版界面聊天；
+    /// 选“本地电脑”的任务由本机内置引擎直接执行，不经过远端桌面。
     /// </summary>
     public class MainForm : Form
     {
         private readonly AgentService _svc = new AgentService();
         private readonly bool _startMinimized;
         private WebView2 _web;
+        private Panel _loginHost;
         private NotifyIcon _tray;
         private ContextMenuStrip _menu;
-        private System.Windows.Forms.Timer _bindTimer;
         private bool _allowExit;
-        private bool _binding;
-        private bool _webReady;
         private bool _balloonShown;
+        private bool _loginPending;
+        private (string name, string value, string domain)? _pendingCookie;
+
+        private RoundedButton _btnLogin;
+        private Label _lblStatus;
+        private FlatLink _linkWeb;
 
         public MainForm(bool startMinimized)
         {
@@ -36,43 +41,264 @@ namespace NewEraAI
             DoubleBuffered = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            _web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.White };
+            _web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.White, Visible = false };
+            _loginHost = BuildLoginHost();
             Controls.Add(_web);
+            Controls.Add(_loginHost);
 
             BuildTray();
             _svc.StatusChanged += OnSvcStatus;
-            _svc.Log("client v2 started, minimized=" + startMinimized + " root=" + _svc.RootDir + " ui=" + _svc.UiDir);
+            _svc.LoggedIn += OnLoggedIn;
+            _svc.Log("client started, minimized=" + startMinimized + " root=" + _svc.RootDir + " ui=" + _svc.UiDir);
 
-            _bindTimer = new System.Windows.Forms.Timer { Interval = 2500 };
-            _bindTimer.Tick += async (s, e) => await OnBindTickAsync();
-
-            Shown += async (s, e) =>
-            {
-                if (_startMinimized && !string.IsNullOrEmpty(_svc.Config.DeviceToken))
-                {
-                    Hide();
-                    _svc.StartRun();
-                }
-                else
-                {
-                    _svc.StartRun();
-                }
-                await InitWebAsync();
-                _bindTimer.Start();
-            };
+            Shown += async (s, e) => await StartupAsync();
             FormClosing += OnFormClosing;
         }
 
-        private void BuildTray()
+        // ------------------------------------------------------------ 登录页
+        private Panel BuildLoginHost()
         {
-            _menu = new ContextMenuStrip();
-            _menu.Items.Add("打开主界面", null, (s, e) => ShowMain());
-            _menu.Items.Add("重新加载界面", null, (s, e) => { try { _web?.Reload(); } catch { } });
-            _menu.Items.Add(new ToolStripSeparator());
-            _menu.Items.Add("退出", null, (s, e) => ExitApp());
-            _tray = new NotifyIcon { Text = "新启年 AI", ContextMenuStrip = _menu, Visible = true };
-            try { _tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { _tray.Icon = SystemIcons.Application; }
-            _tray.DoubleClick += (s, e) => ShowMain();
+            var host = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
+
+            var card = new BorderPanel { Size = new Size(468, 452), BackColor = Color.White };
+
+            var logo = new PictureBox
+            {
+                Size = new Size(60, 60),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.Transparent,
+                Image = LoadLogo()
+            };
+
+            var title = new Label
+            {
+                Text = "新启年 AI",
+                Font = Theme.Font(21f, true),
+                ForeColor = Theme.Text,
+                AutoSize = true,
+                BackColor = Color.Transparent
+            };
+            var sub = new Label
+            {
+                Text = "本地电脑客户端",
+                Font = Theme.Font(10f),
+                ForeColor = Theme.Muted,
+                AutoSize = true,
+                BackColor = Color.Transparent
+            };
+            var line = new Panel { Height = 1, Width = 388, BackColor = Theme.Line };
+
+            var head = new Label
+            {
+                Text = "登录后开始使用",
+                Font = Theme.Font(13f, true),
+                ForeColor = Theme.Text,
+                AutoSize = true,
+                BackColor = Color.Transparent
+            };
+            var desc = new Label
+            {
+                Text = "点击登录按钮，会用系统默认浏览器打开新启年登录页。\r\n授权完成后自动回到这里，这台电脑会出现在网站的本地电脑列表里。",
+                Font = Theme.Font(9.5f),
+                ForeColor = Theme.Muted,
+                AutoSize = false,
+                Size = new Size(388, 52),
+                BackColor = Color.Transparent
+            };
+
+            _btnLogin = new RoundedButton
+            {
+                Text = "登录新启年账号",
+                Size = new Size(388, 46),
+                Primary = true,
+                Font = Theme.Font(11f, true)
+            };
+            _btnLogin.Click += (s, e) => StartLogin();
+
+            _lblStatus = new Label
+            {
+                Text = "未登录",
+                Font = Theme.Font(9f),
+                ForeColor = Theme.Muted,
+                AutoSize = false,
+                Size = new Size(388, 40),
+                TextAlign = ContentAlignment.MiddleCenter,
+                BackColor = Color.Transparent
+            };
+
+            _linkWeb = new FlatLink { Text = "先在网页版打开", AutoSize = true };
+            _linkWeb.Click += (s, e) => OpenWebSite();
+
+            var foot = new Label
+            {
+                Text = "本地电脑执行的任务只在这台电脑上跑，文件保存在 C:\\NewEraAI",
+                Font = Theme.Font(8.5f),
+                ForeColor = Color.FromArgb(0x94, 0xA3, 0xB8),
+                AutoSize = false,
+                Size = new Size(388, 18),
+                TextAlign = ContentAlignment.MiddleCenter,
+                BackColor = Color.Transparent
+            };
+
+            card.Controls.Add(logo);
+            card.Controls.Add(title);
+            card.Controls.Add(sub);
+            card.Controls.Add(line);
+            card.Controls.Add(head);
+            card.Controls.Add(desc);
+            card.Controls.Add(_btnLogin);
+            card.Controls.Add(_lblStatus);
+            card.Controls.Add(_linkWeb);
+            card.Controls.Add(foot);
+
+            LayoutCard(card, logo, title, sub, line, head, desc, foot);
+            host.Controls.Add(card);
+            host.Resize += (s, e) =>
+            {
+                card.Left = Math.Max(0, (host.Width - card.Width) / 2);
+                card.Top = Math.Max(0, (host.Height - card.Height) / 2);
+            };
+            return host;
+        }
+
+        private static void LayoutCard(BorderPanel card, PictureBox logo, Label title, Label sub,
+                                       Panel line, Label head, Label desc, Label foot)
+        {
+            int w = card.Width;
+            int cx = w / 2;
+            logo.Left = cx - logo.Width / 2;
+            logo.Top = 26;
+
+            title.Left = cx - title.Width / 2;
+            title.Top = 94;
+            sub.Left = cx - sub.Width / 2;
+            sub.Top = 96 + title.Height;
+
+            line.Left = (w - line.Width) / 2;
+            line.Top = 150;
+
+            head.Left = (w - 388) / 2;
+            head.Top = 172;
+            desc.Left = (w - 388) / 2;
+            desc.Top = 202;
+
+            var btn = card.Controls.OfType<RoundedButton>().FirstOrDefault();
+            if (btn != null) { btn.Left = (w - btn.Width) / 2; btn.Top = 268; }
+            var status = card.Controls.OfType<Label>().FirstOrDefault(x => x.TextAlign == ContentAlignment.MiddleCenter && x != foot);
+            if (status != null) { status.Left = (w - status.Width) / 2; status.Top = 320; }
+            var link = card.Controls.OfType<FlatLink>().FirstOrDefault();
+            if (link != null) { link.Left = cx - link.Width / 2; link.Top = 368; }
+            foot.Left = (w - foot.Width) / 2;
+            foot.Top = 400;
+        }
+
+        private static Image LoadLogo()
+        {
+            try
+            {
+                var asm = typeof(MainForm).Assembly;
+                using var st = asm.GetManifestResourceStream("logo.png");
+                if (st != null) using (var ms = new MemoryStream()) { st.CopyTo(ms); ms.Position = 0; return Image.FromStream(ms); }
+            }
+            catch { }
+            try
+            {
+                string p = Path.Combine(AppContext.BaseDirectory, "logo.png");
+                if (File.Exists(p)) return Image.FromFile(p);
+            }
+            catch { }
+            return null;
+        }
+
+        private void StartLogin()
+        {
+            if (_loginPending) return;
+            _loginPending = true;
+            _btnLogin.Enabled = false;
+            _btnLogin.Text = "等待浏览器登录…";
+            _btnLogin.Invalidate();
+            _lblStatus.ForeColor = Theme.Muted;
+            _lblStatus.Text = "已用系统默认浏览器打开登录页，请完成授权…";
+            _svc.StartLogin();
+            // 登录超时或用户直接关掉浏览器时，30 秒后允许重新点击
+            var t = new System.Windows.Forms.Timer { Interval = 30000 };
+            t.Tick += (s, e) =>
+            {
+                t.Stop(); t.Dispose();
+                if (_loginPending)
+                {
+                    _loginPending = false;
+                    _btnLogin.Enabled = true;
+                    _btnLogin.Text = _svc.HasDevice ? "重新登录新启年账号" : "登录新启年账号";
+                    _btnLogin.Invalidate();
+                    _lblStatus.Text = "还没完成登录，可以再点一次登录按钮";
+                }
+            };
+            t.Start();
+        }
+
+        private void OpenWebSite()
+        {
+            try { Process.Start(new ProcessStartInfo(_svc.Config.Server.TrimEnd('/') + "/chat") { UseShellExecute = true }); }
+            catch (Exception e) { _svc.Log("open web failed: " + e.Message); }
+        }
+
+        // ------------------------------------------------------------ 启动
+        private async Task StartupAsync()
+        {
+            if (_startMinimized && _svc.HasDevice)
+            {
+                Hide();
+                _svc.EnsureRun();
+            }
+
+            await EnsureWebView2Async();
+            await InitWebAsync();
+
+            if (_svc.HasDevice)
+            {
+                _svc.EnsureRun();
+                bool ok = false;
+                try { ok = await CheckLoggedInAsync(); } catch { }
+                if (ok) ShowChat();
+                else ShowLogin("登录状态已过期，请重新登录", "这台电脑已绑定账号，重新登录只是恢复客户端内的登录态。");
+            }
+            else
+            {
+                ShowLogin("未登录", null);
+            }
+        }
+
+        /// <summary>系统没装 WebView2 运行时时，静默安装安装包里自带的安装器。</summary>
+        private async Task EnsureWebView2Async()
+        {
+            try
+            {
+                string probe = CoreWebView2Environment.GetAvailableBrowserVersionString();
+                if (!string.IsNullOrEmpty(probe)) return;
+            }
+            catch { }
+
+            string boot = Path.Combine(_svc.RootDir, "wv2", "MicrosoftEdgeWebview2Setup.exe");
+            if (!File.Exists(boot)) boot = Path.Combine(AppContext.BaseDirectory, "wv2", "MicrosoftEdgeWebview2Setup.exe");
+            if (!File.Exists(boot))
+            {
+                _svc.Log("webview2 runtime missing and bootstrapper not found");
+                MessageBox.Show("这台电脑缺少 Microsoft Edge WebView2 运行时，请在安装程序里修复安装。",
+                    "新启年 AI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            try
+            {
+                _svc.Log("installing webview2 runtime from " + boot);
+                var psi = new ProcessStartInfo(boot) { UseShellExecute = false, CreateNoWindow = true, Arguments = "/silent /install" };
+                using var p = Process.Start(psi);
+                if (p != null) await p.WaitForExitAsync();
+            }
+            catch (Exception e)
+            {
+                _svc.Log("webview2 install failed: " + e.Message);
+            }
         }
 
         private async Task InitWebAsync()
@@ -90,8 +316,7 @@ namespace NewEraAI
                 cw.Settings.IsZoomControlEnabled = true;
                 cw.Settings.AreBrowserAcceleratorKeysEnabled = true;
 
-                // 本地打包的网页版聊天界面：/chat 文档与 /static/* 从安装目录 ui 读取；
-                // 所有 /api、SSE、WebSocket、SSO 跳转仍然直接访问主站，保持同源登录态与数据同步。
+                // 聊天界面文档与静态资源从安装目录 ui 本地读取（零延迟），API/SSE/WS 仍直连主站
                 cw.AddWebResourceRequestedFilter("https://ai.newera2625.top/chat*", CoreWebView2WebResourceContext.All);
                 cw.AddWebResourceRequestedFilter("https://ai.newera2625.top/static/*", CoreWebView2WebResourceContext.All);
                 cw.WebResourceRequested += OnWebResourceRequested;
@@ -102,31 +327,135 @@ namespace NewEraAI
                     {
                         if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)) return;
                         e.Handled = true;
-                        if (uri.Host.EndsWith("newera2625.top", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _web.Source = uri;
-                        }
-                        else
-                        {
-                            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
-                        }
+                        if (uri.Host.EndsWith("newera2625.top", StringComparison.OrdinalIgnoreCase)) _web.Source = uri;
+                        else Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
                     }
                     catch { }
                 };
                 cw.NavigationCompleted += (s, e) =>
                 {
-                    _webReady = true;
                     _svc.Log("webview navigation completed, success=" + e.IsSuccess + " status=" + e.WebErrorStatus);
                 };
-                _webReady = true;
-                _web.Source = new Uri(_svc.Config.Server.TrimEnd('/') + "/chat");
+
+                if (_pendingCookie != null)
+                {
+                    await ApplyCookieAsync(_pendingCookie.Value);
+                    _pendingCookie = null;
+                    ShowChat();
+                }
             }
             catch (Exception e)
             {
                 _svc.Log("webview init failed: " + e);
-                MessageBox.Show("聊天界面初始化失败：" + e.Message + "\r\n请确认系统已安装 Microsoft Edge WebView2 Runtime（Windows 11 默认自带）。",
-                    "新启年 AI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("聊天界面初始化失败：" + e.Message, "新启年 AI", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private Task ApplyCookieAsync((string name, string value, string domain) ck)
+        {
+            if (_web?.CoreWebView2 == null) { _pendingCookie = ck; return Task.CompletedTask; }
+            var cm = _web.CoreWebView2.CookieManager;
+            foreach (var dom in new[] { ck.domain, "ai.newera2625.top" })
+            {
+                try
+                {
+                    var c = cm.CreateCookie(ck.name, ck.value, dom, "/");
+                    c.IsHttpOnly = true;
+                    c.IsSecure = true;
+                    c.Expires = DateTime.Now.AddDays(30);
+                    try { c.SameSite = CoreWebView2CookieSameSiteKind.Lax; } catch { }
+                    cm.AddOrUpdateCookie(c);
+                }
+                catch (Exception e) { _svc.Log("set cookie failed for " + dom + ": " + e.Message); }
+            }
+            return Task.CompletedTask;
+        }
+
+        private void ShowLogin(string status, string desc)
+        {
+            try
+            {
+                if (IsDisposed) return;
+                _loginHost.Visible = true;
+                _loginHost.BringToFront();
+                _web.Visible = false;
+                _btnLogin.Enabled = true;
+                _btnLogin.Text = _svc.HasDevice ? "重新登录新启年账号" : "登录新启年账号";
+                _btnLogin.Invalidate();
+                _lblStatus.ForeColor = Theme.Muted;
+                _lblStatus.Text = string.IsNullOrEmpty(desc) ? (status ?? "未登录") : (status + "\r\n" + desc);
+            }
+            catch { }
+        }
+
+        private async void ShowChat()
+        {
+            try
+            {
+                if (IsDisposed) return;
+                if (InvokeRequired) { BeginInvoke(new Action(ShowChat)); return; }
+                if (_pendingCookie != null && _web?.CoreWebView2 != null)
+                {
+                    var ck = _pendingCookie.Value;
+                    _pendingCookie = null;
+                    await ApplyCookieAsync(ck);
+                    await Task.Delay(200);
+                }
+                _loginHost.Visible = false;
+                _web.Visible = true;
+                string target = _svc.Config.Server.TrimEnd('/') + "/chat";
+                if (_web.Source == null || _web.Source.AbsoluteUri.TrimEnd('/') != target)
+                    _web.Source = new Uri(target);
+            }
+            catch { }
+        }
+
+        private void OnLoggedIn(string deviceId, string token, string name, string ticket)
+        {
+            try
+            {
+                if (InvokeRequired) { BeginInvoke(new Action(async () => await AfterLoginAsync(ticket))); return; }
+                _ = AfterLoginAsync(ticket);
+            }
+            catch { }
+        }
+
+        private async Task AfterLoginAsync(string ticket)
+        {
+            _lblStatus.ForeColor = Theme.Ok;
+            _lblStatus.Text = "登录成功，正在进入客户端…";
+            if (!string.IsNullOrEmpty(ticket))
+            {
+                try
+                {
+                    var ck = await _svc.ExchangeSessionAsync(ticket);
+                    await ApplyCookieAsync(ck);
+                    await Task.Delay(200);
+                    _svc.Log("login state handed over, cookie=" + ck.name);
+                }
+                catch (Exception e)
+                {
+                    _svc.Log("exchange session failed: " + e.Message);
+                    MessageBox.Show("登录成功，但把登录态同步到客户端时失败：" + e.Message +
+                        "\r\n\r\n可以点“重新登录”再走一遍。", "新启年 AI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            _svc.EnsureRun();
+            ShowChat();
+        }
+
+        // ------------------------------------------------------------ 托盘
+        private void BuildTray()
+        {
+            _menu = new ContextMenuStrip();
+            _menu.Items.Add("打开主界面", null, (s, e) => ShowMain());
+            _menu.Items.Add("重新登录", null, (s, e) => { ShowMain(); ShowLogin("未登录", null); });
+            _menu.Items.Add("重新加载界面", null, (s, e) => { try { _web?.Reload(); } catch { } });
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add("退出", null, (s, e) => ExitApp());
+            _tray = new NotifyIcon { Text = "新启年 AI", ContextMenuStrip = _menu, Visible = true };
+            try { _tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { _tray.Icon = SystemIcons.Application; }
+            _tray.DoubleClick += (s, e) => ShowMain();
         }
 
         private static string MimeFor(string path)
@@ -164,14 +493,8 @@ namespace NewEraAI
                 if (!string.Equals(uri.Host, "ai.newera2625.top", StringComparison.OrdinalIgnoreCase)) return;
                 string rel = null;
                 string path = uri.AbsolutePath;
-                if (path == "/chat" || path == "/chat/")
-                {
-                    rel = "index.html";
-                }
-                else if (path.StartsWith("/static/", StringComparison.Ordinal))
-                {
-                    rel = Uri.UnescapeDataString(path.Substring("/static/".Length));
-                }
+                if (path == "/chat" || path == "/chat/") rel = "index.html";
+                else if (path.StartsWith("/static/", StringComparison.Ordinal)) rel = Uri.UnescapeDataString(path.Substring("/static/".Length));
                 if (string.IsNullOrEmpty(rel)) return;
                 rel = rel.Replace('\\', '/').TrimStart('/');
                 string baseDir = Path.GetFullPath(_svc.UiDir);
@@ -210,85 +533,8 @@ namespace NewEraAI
             req.Headers.TryAddWithoutValidation("Cookie", ck);
             using var resp = await AgentService.Http.SendAsync(req);
             if (!resp.IsSuccessStatusCode) return false;
-            string txt = await resp.Content.ReadAsStringAsync();
-            var jo = JsonNode.Parse(txt) as JsonObject;
+            var jo = JsonNode.Parse(await resp.Content.ReadAsStringAsync()) as JsonObject;
             return jo?["logged_in"]?.GetValue<bool>() == true;
-        }
-
-        private async Task OnBindTickAsync()
-        {
-            if (_binding || !_webReady || _web?.CoreWebView2 == null) return;
-            if (!string.IsNullOrEmpty(_svc.Config.DeviceToken)) return;
-            try
-            {
-                if (!await CheckLoggedInAsync()) return;
-                await BindDeviceAsync();
-            }
-            catch (Exception e)
-            {
-                _svc.Log("bind tick failed: " + e.Message);
-            }
-        }
-
-        private async Task BindDeviceAsync()
-        {
-            if (_binding) return;
-            _binding = true;
-            try
-            {
-                string ck = await GetCookieHeaderAsync();
-                if (string.IsNullOrEmpty(ck)) return;
-                string baseUrl = _svc.Config.Server.TrimEnd('/');
-                string pcName = Environment.MachineName;
-                var codeBody = new JsonObject { ["name"] = pcName, ["port"] = 0, ["state"] = "ready" };
-                using (var content = new StringContent(codeBody.ToJsonString(), Encoding.UTF8, "application/json"))
-                using (var r = await AgentService.Http.PostAsync(baseUrl + "/api/local/code", content))
-                {
-                    string txt = await r.Content.ReadAsStringAsync();
-                    if (!r.IsSuccessStatusCode) { _svc.Log("local code failed: " + txt); return; }
-                    var jo = JsonNode.Parse(txt) as JsonObject;
-                    string code = jo?["code"]?.GetValue<string>() ?? "";
-                    string deviceCode = jo?["device_code"]?.GetValue<string>() ?? "";
-                    if (string.IsNullOrEmpty(code)) return;
-
-                    using var appReq = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/local/approve");
-                    appReq.Headers.TryAddWithoutValidation("Cookie", ck);
-                    appReq.Content = new StringContent(new JsonObject { ["code"] = code }.ToJsonString(), Encoding.UTF8, "application/json");
-                    using var ar = await AgentService.Http.SendAsync(appReq);
-                    string atxt = await ar.Content.ReadAsStringAsync();
-                    if (!ar.IsSuccessStatusCode) { _svc.Log("approve failed: " + atxt); return; }
-                    var ajo = JsonNode.Parse(atxt) as JsonObject;
-                    string id = ajo?["device_id"]?.GetValue<string>() ?? "";
-                    string token = ajo?["token"]?.GetValue<string>() ?? "";
-                    string name = ajo?["name"]?.GetValue<string>() ?? pcName;
-                    if (string.IsNullOrEmpty(token) && !string.IsNullOrEmpty(deviceCode))
-                    {
-                        // 绑定接口不会直接回传长期令牌，按 device_code 轮询取回（与旧客户端兜底路径一致）
-                        for (int i = 0; i < 4 && string.IsNullOrEmpty(token); i++)
-                        {
-                            if (i > 0) await Task.Delay(600);
-                            using var pr = await AgentService.Http.GetAsync(baseUrl + "/api/local/code/" + Uri.EscapeDataString(deviceCode));
-                            if (!pr.IsSuccessStatusCode) continue;
-                            var pjo = JsonNode.Parse(await pr.Content.ReadAsStringAsync()) as JsonObject;
-                            if (pjo?["approved"]?.GetValue<bool>() == true)
-                            {
-                                token = pjo?["token"]?.GetValue<string>() ?? "";
-                                if (string.IsNullOrEmpty(id)) id = pjo?["device_id"]?.GetValue<string>() ?? "";
-                                if (string.IsNullOrEmpty(name)) name = pjo?["name"]?.GetValue<string>() ?? pcName;
-                            }
-                        }
-                    }
-                    if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(token))
-                    {
-                        _svc.Log("auto bind ok device=" + id + " name=" + name);
-                        _svc.ApplyBinding(id, token, name);
-                    }
-                }
-            }
-            finally
-            {
-                _binding = false;
-            }
         }
 
         private void OnSvcStatus(ConnState state, string title, string detail)
@@ -308,6 +554,11 @@ namespace NewEraAI
                     {
                         _balloonShown = true;
                         try { _tray.ShowBalloonTip(2000, "新启年 AI", "本地电脑「" + _svc.PcName + "」已上线，可在新建任务时选择这台电脑。", ToolTipIcon.Info); } catch { }
+                    }
+                    if (_loginPending && state == ConnState.Error)
+                    {
+                        _lblStatus.ForeColor = Theme.Err;
+                        _lblStatus.Text = detail;
                     }
                 }));
             }
@@ -339,7 +590,6 @@ namespace NewEraAI
         private void ExitApp()
         {
             _allowExit = true;
-            try { _bindTimer?.Stop(); } catch { }
             try { _svc.StopAll(); } catch { }
             try { _tray.Visible = false; _tray.Dispose(); } catch { }
             Application.Exit();
@@ -347,7 +597,6 @@ namespace NewEraAI
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            try { _bindTimer?.Stop(); _bindTimer?.Dispose(); } catch { }
             try { _svc.Dispose(); } catch { }
             try { _web?.Dispose(); } catch { }
             base.OnFormClosed(e);

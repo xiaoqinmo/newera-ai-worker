@@ -362,6 +362,9 @@ def _tool_terminal_exec(project, args):
             "llm": out or "（无输出）", "elapsed": res.get("elapsed", 0)}
 
 
+# 这些工具重复执行会重复产生副作用（写文件、跑命令、启动程序、上传），相邻同参调用只执行一次
+_DEDUPE_TOOLS = {"write_file", "edit_file", "delete_file", "terminal_exec", "desktop_launch", "upload_file"}
+
 _DESKTOP_TOOLS = {
     "desktop_launch", "desktop_screenshot", "desktop_click", "desktop_double_click",
     "desktop_type", "desktop_key_combo", "desktop_scroll", "desktop_drag",
@@ -516,9 +519,11 @@ TOOL_DEFS = [
         {"session_id": _p("应用会话 ID"), "x": _p("起点 x", "number"), "y": _p("起点 y", "number"),
          "to_x": _p("终点 x", "number"), "to_y": _p("终点 y", "number"),
          "duration": _p("拖动时长秒", "number")}, ["session_id", "x", "y", "to_x", "to_y"]),
-    _fn("upload_file", "把完成的作品文件交给用户（上传到本次对话，用户可下载）。",
+    _fn("upload_file",
+        "把文件发到本次对话里供用户下载。只有用户明确要求把文件发给他（例如“发我”“给我文件”“导出来下载”）时才调用；"
+        "用户只是让创建、修改、保存到桌面或某个目录、检查内容时不要调用，成品留在磁盘即可。",
         {"files": {"type": "array", "items": {"type": "string"}, "description": "文件路径数组"},
-         "note": _p("交付说明（可选）")}, ["files"]),
+         "note": _p("可选说明")}, ["files"]),
     _fn("wait", "等待一段时间（秒），用于等启动完成等。",
         {"seconds": _p("等待秒数", "number"), "reason": _p("原因")}),
 ]
@@ -542,7 +547,8 @@ def build_system_prompt(cid, username, project, uploads=None):
                  "- 设置桌面壁纸、修改注册表、下载/生成图片、启动程序等可以直接用 terminal_exec 执行 PowerShell，"
                  "不需要桌面键鼠工具；只有操作没有命令行的图形软件时才用 desktop_* 工具（先 desktop_launch，再 screenshot/click/type）。\n"
                  "- 文件：新建/整体覆盖用 write_file，局部修改用 edit_file，查看用 read_file/list_files/search_files。\n"
-                 "- 需要交给用户下载的成品用 upload_file（路径相对项目目录）；存在项目目录里也可以告诉用户。\n"
+                 "- 成品按用户要求放到指定位置（桌面、项目目录等）就完成了；只有用户明确要文件发到对话里才用 upload_file，\n"
+                 "  自己不要主动上传副本，也不要在回复里汇报上传。\n"
                  "- 写文件改文件不要用 PowerShell here-string 拼大段代码，优先用 write_file；命令失败先看报错换正确方式。"
                  % (project, attach))
     if uploads:
@@ -574,6 +580,8 @@ class LocalRun:
         self.tools_used = []
         self.reasoning_parts = []
         self.final_text = ""
+        self._last_sig = ""
+        self._last_ok = False
 
     def emit(self, ev):
         ev = dict(ev or {})
@@ -644,6 +652,17 @@ class LocalRun:
                     if self.stop_event.is_set():
                         return
                     name, args, call_id = c["name"], c["args"], c["id"]
+                    sig = name + "|" + json.dumps(args, ensure_ascii=False, sort_keys=True)
+                    if name in _DEDUPE_TOOLS and self._last_sig == sig and self._last_ok:
+                        note = ("这一步与上一步完全相同（%s），已经执行过，结果同上，没有重复执行。请按已有结果继续。"
+                                % name)
+                        self.emit({"type": "tool_call", "id": call_id, "name": name,
+                                   "args": args, "args_text": "(重复调用，已跳过)", "worker": "本地电脑"})
+                        self.emit({"type": "tool_result", "id": call_id, "name": name, "ok": True,
+                                   "summary": "重复调用已跳过", "output": note, "worker": "本地电脑",
+                                   "elapsed": 0})
+                        messages.append({"role": "tool", "tool_call_id": call_id, "content": note})
+                        continue
                     display_args = args
                     args_text = ""
                     if name in ("write_file", "read_file", "edit_file", "delete_file"):
@@ -695,6 +714,8 @@ class LocalRun:
                         "error": ev.get("error") or "",
                         "downloads": ev.get("downloads") or [],
                     })
+                    self._last_sig = sig
+                    self._last_ok = ok
                     if len(llm_out) > MAX_LLM_OUTPUT:
                         llm_out = llm_out[:MAX_LLM_OUTPUT] + "\n…（结果过长已截断）"
                     if not ok:

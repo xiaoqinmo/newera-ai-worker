@@ -393,6 +393,24 @@ namespace NewEraSetup
                 try { File.Delete(tmpZip); } catch { }
             }
 
+            // 系统没有内置浏览器内核（WebView2）时，用安装包自带的安装器静默装上，不依赖用户手动装
+            progress.Report((91, "正在检查浏览器内核…"));
+            try
+            {
+                if (!WebView2Present())
+                {
+                    string boot = Path.Combine(dir, "wv2", "MicrosoftEdgeWebview2Setup.exe");
+                    if (File.Exists(boot))
+                    {
+                        progress.Report((91, "正在安装浏览器内核…"));
+                        var psi = new ProcessStartInfo(boot) { UseShellExecute = false, CreateNoWindow = true, Arguments = "/silent /install" };
+                        using var bp = Process.Start(psi);
+                        try { bp?.WaitForExit(240000); } catch { }
+                    }
+                }
+            }
+            catch { }
+
             progress.Report((92, "正在创建快捷方式…"));
             string appDir = Path.Combine(dir, "app");
             string exe = Path.Combine(appDir, "NewEraAI.exe");
@@ -423,7 +441,7 @@ namespace NewEraSetup
             {
                 using var un = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\NewEraAI");
                 un.SetValue("DisplayName", "新启年 AI 本地电脑客户端");
-                un.SetValue("DisplayVersion", "2.0.0");
+                un.SetValue("DisplayVersion", "2.1.0");
                 un.SetValue("Publisher", "新启年工作室");
                 un.SetValue("DisplayIcon", exe + ",0");
                 un.SetValue("InstallLocation", dir);
@@ -434,6 +452,27 @@ namespace NewEraSetup
             catch { }
             progress.Report((100, "安装完成"));
             System.Threading.Thread.Sleep(250);
+        }
+
+        private static bool WebView2Present()
+        {
+            try
+            {
+                foreach (var root in new[]
+                {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "EdgeWebView", "Application"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "EdgeWebView", "Application")
+                })
+                {
+                    if (!Directory.Exists(root)) continue;
+                    foreach (var d in Directory.GetDirectories(root))
+                    {
+                        if (File.Exists(Path.Combine(d, "msedgewebview2.exe"))) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static void CreateShortcut(string lnkPath, string target, string workDir, string desc)

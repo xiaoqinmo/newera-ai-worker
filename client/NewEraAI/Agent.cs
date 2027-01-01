@@ -132,22 +132,24 @@ namespace NewEraAI
             return b + "/api/local/agent/ws?token=" + Uri.EscapeDataString(token);
         }
 
-        // ------------------------------------------------------------ 登录流程
+        // ------------------------------------------------------------ 登录流程（默认浏览器 + 本地回调 + 登录态交接）
+        public event Action<string, string, string, string> LoggedIn; // deviceId, token, name, ticket
+
         public void StartLogin()
         {
             CancelLogin();
-            CancelRun();
             _loginCts = new CancellationTokenSource();
             var ct = _loginCts.Token;
-            Emit(ConnState.LoggingIn, "等待浏览器登录…", "已打开新启年 SSO 登录页，请完成登录授权");
+            Emit(ConnState.LoggingIn, "等待浏览器登录…", "已用默认浏览器打开新启年登录页，完成登录后这里会自动继续");
             Task.Run(async () =>
             {
                 try { await LoginFlowAsync(ct); }
-                catch (OperationCanceledException) { Emit(ConnState.Idle, "未登录", "点击下方按钮登录新启年账号"); }
+                catch (OperationCanceledException) { }
                 catch (Exception e)
                 {
                     Log("login error: " + e);
-                    Emit(ConnState.Error, "登录失败", (e.Message ?? "未知错误").Length > 90 ? e.Message.Substring(0, 90) : e.Message);
+                    string msg = e.Message ?? "未知错误";
+                    Emit(ConnState.Error, "登录失败", msg.Length > 90 ? msg.Substring(0, 90) : msg);
                 }
             });
         }
@@ -174,40 +176,62 @@ namespace NewEraAI
             return p;
         }
 
-        private async Task LoginFlowAsync(CancellationToken ct)
+        private void OnLoggedIn(string id, string token, string name, string ticket)
+        {
+            Config.DeviceId = id;
+            Config.DeviceToken = token;
+            Config.DeviceName = name;
+            Config.Save();
+            Log("login ok device=" + id + " name=" + name + " ticket=" + (string.IsNullOrEmpty(ticket) ? "none" : "yes"));
+            Emit(ConnState.Connecting, "登录成功，正在进入客户端…", "设备「" + name + "」已绑定到当前账号");
+            try { LoggedIn?.Invoke(id, token, name, ticket); } catch { }
+        }
+
+        private async System.Threading.Tasks.Task LoginFlowAsync(CancellationToken ct)
         {
             int cbPort = FreePort();
             var listener = new HttpListener();
             listener.Prefixes.Add("http://127.0.0.1:" + cbPort + "/");
-            listener.Start();
+            try { listener.Start(); }
+            catch (Exception e)
+            {
+                // 端口占用或权限不足时不阻断登录：仍走轮询兜底
+                Log("callback listener failed: " + e.Message);
+                listener = null;
+            }
             _cbListener = listener;
 
-            var cbResult = new TaskCompletionSource<(string id, string token, string name)>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = Task.Run(async () =>
+            var cbResult = new TaskCompletionSource<(string id, string token, string name, string ticket)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (listener != null)
             {
-                while (listener.IsListening && !ct.IsCancellationRequested)
+                var lsn = listener;
+                _ = Task.Run(async () =>
                 {
-                    HttpListenerContext ctx;
-                    try { ctx = await listener.GetContextAsync(); }
-                    catch { break; }
-                    try
+                    while (lsn.IsListening && !ct.IsCancellationRequested)
                     {
-                        var q = ctx.Request.QueryString;
-                        string id = q["device_id"] ?? "";
-                        string token = q["token"] ?? "";
-                        string name = q["name"] ?? PcName;
-                        bool ok = !string.IsNullOrEmpty(token) && !string.IsNullOrEmpty(id);
-                        byte[] body = Encoding.UTF8.GetBytes(CallbackHtml(ok, name));
-                        ctx.Response.StatusCode = 200;
-                        ctx.Response.ContentType = "text/html; charset=utf-8";
-                        ctx.Response.ContentLength64 = body.Length;
-                        await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
-                        ctx.Response.OutputStream.Close();
-                        if (ok) cbResult.TrySetResult((id, token, name));
+                        HttpListenerContext ctx;
+                        try { ctx = await lsn.GetContextAsync(); }
+                        catch { break; }
+                        try
+                        {
+                            var q = ctx.Request.QueryString;
+                            string id = q["device_id"] ?? "";
+                            string token = q["token"] ?? "";
+                            string name = q["name"] ?? PcName;
+                            string ticket = q["ticket"] ?? "";
+                            bool ok = !string.IsNullOrEmpty(token) && !string.IsNullOrEmpty(id);
+                            byte[] body = Encoding.UTF8.GetBytes(CallbackHtml(ok, name));
+                            ctx.Response.StatusCode = 200;
+                            ctx.Response.ContentType = "text/html; charset=utf-8";
+                            ctx.Response.ContentLength64 = body.Length;
+                            await ctx.Response.OutputStream.WriteAsync(body, 0, body.Length);
+                            ctx.Response.OutputStream.Close();
+                            if (ok) cbResult.TrySetResult((id, token, name, ticket));
+                        }
+                        catch { }
                     }
-                    catch { }
-                }
-            }, ct);
+                }, ct);
+            }
 
             var reqObj = new JsonObject { ["name"] = PcName, ["port"] = cbPort, ["state"] = "ready" };
             var resp = await PostJsonAsync(Api("/api/local/code"), reqObj, ct);
@@ -215,52 +239,53 @@ namespace NewEraAI
             string deviceCode = resp?["device_code"]?.GetValue<string>() ?? "";
             string url = resp?["url"]?.GetValue<string>() ?? "";
             if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(url))
-                throw new Exception("服务器没有返回设备码，请稍后重试");
+                throw new Exception("服务器没有返回登录地址，请稍后重试");
 
-            try
-            {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
-            catch (Exception e)
-            {
-                Log("open browser failed: " + e.Message);
+            if (!OpenBrowser(url))
                 throw new Exception("无法打开默认浏览器，请手动访问：" + url);
-            }
             Log("login url: " + url + " cbPort=" + cbPort);
 
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linked.CancelAfter(TimeSpan.FromMinutes(10));
-            string devId = "", devToken = "", devName = PcName;
             var pollTask = PollCodeAsync(deviceCode, linked.Token);
             var done = await Task.WhenAny(cbResult.Task, pollTask);
+            if (linked.IsCancellationRequested && !ct.IsCancellationRequested && !cbResult.Task.IsCompleted)
+            {
+                if (pollTask.IsCompletedSuccessfully && pollTask.Result == null)
+                    throw new Exception("登录超时，请重新点击登录");
+            }
+            string devId, devToken, devName, devTicket;
             if (done == cbResult.Task)
             {
                 var r = await cbResult.Task;
-                devId = r.id; devToken = r.token; devName = r.name;
+                devId = r.id; devToken = r.token; devName = r.name; devTicket = r.ticket;
             }
             else
             {
                 var r = await pollTask;
-                if (r == null)
-                {
-                    if (linked.IsCancellationRequested && !ct.IsCancellationRequested)
-                        throw new Exception("登录超时，请重新点击登录");
-                    return; // cancelled
-                }
-                devId = r.Value.id; devToken = r.Value.token; devName = r.Value.name;
+                if (r == null) return;
+                devId = r.Value.id; devToken = r.Value.token; devName = r.Value.name; devTicket = r.Value.ticket;
             }
             CancelLogin();
-
-            Config.DeviceId = devId;
-            Config.DeviceToken = devToken;
-            Config.DeviceName = devName;
-            Config.Save();
-            Log("login ok device=" + devId + " name=" + devName);
-            Emit(ConnState.Connecting, "登录成功，正在启动本地服务…", "设备「" + devName + "」已绑定到当前账号");
-            StartRun();
+            OnLoggedIn(devId, devToken, devName, devTicket);
         }
 
-        private async Task<(string id, string token, string name)?> PollCodeAsync(string deviceCode, CancellationToken ct)
+        /// <summary>用系统默认浏览器打开登录页；失败时返回 false，由界面回退到内置浏览器窗口。</summary>
+        public bool OpenBrowser(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log("open default browser failed: " + e.Message);
+                return false;
+            }
+        }
+
+        private async Task<(string id, string token, string name, string ticket)?> PollCodeAsync(string deviceCode, CancellationToken ct)
         {
             if (string.IsNullOrEmpty(deviceCode)) return null;
             while (!ct.IsCancellationRequested)
@@ -276,13 +301,34 @@ namespace NewEraAI
                         string id = node["device_id"]?.GetValue<string>() ?? "";
                         string token = node["token"]?.GetValue<string>() ?? "";
                         string name = node["name"]?.GetValue<string>() ?? PcName;
-                        if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(token)) return (id, token, name);
+                        string ticket = node["ticket"]?.GetValue<string>() ?? "";
+                        if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(token)) return (id, token, name, ticket);
                     }
                 }
                 catch (OperationCanceledException) { return null; }
                 catch { }
             }
             return null;
+        }
+
+        /// <summary>把浏览器里的登录态换到客户端（一次性票据，单次可用）。</summary>
+        public async Task<(string name, string value, string domain)> ExchangeSessionAsync(string ticket)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, Api("/api/local/session"));
+            req.Headers.TryAddWithoutValidation("X-Local-Token", Config.DeviceToken);
+            req.Content = new StringContent(new JsonObject { ["ticket"] = ticket }.ToJsonString(), Encoding.UTF8, "application/json");
+            using var resp = await Http.SendAsync(req);
+            string txt = await resp.Content.ReadAsStringAsync();
+            if (!resp.IsSuccessStatusCode)
+            {
+                string msg = txt;
+                try { msg = (JsonNode.Parse(txt) as JsonObject)?["detail"]?.GetValue<string>() ?? txt; } catch { }
+                throw new Exception(string.IsNullOrEmpty(msg) ? ("HTTP " + (int)resp.StatusCode) : msg);
+            }
+            var jo = JsonNode.Parse(txt) as JsonObject;
+            return (jo?["cookie_name"]?.GetValue<string>() ?? "auth_token",
+                    jo?["cookie_value"]?.GetValue<string>() ?? "",
+                    jo?["domain"]?.GetValue<string>() ?? ".newera2625.top");
         }
 
         private static string CallbackHtml(bool ok, string name)
@@ -316,6 +362,15 @@ namespace NewEraAI
         }
 
         // ------------------------------------------------------------ 运行（本地 worker + 反向隧道）
+        public bool HasDevice => !string.IsNullOrEmpty(Config.DeviceToken) && !string.IsNullOrEmpty(Config.DeviceId);
+
+        /// <summary>已在本机跑着就不重复启动，避免设备在列表里闪断。</summary>
+        public void EnsureRun()
+        {
+            if (_runCts != null && !_runCts.IsCancellationRequested) return;
+            StartRun();
+        }
+
         public void StartRun()
         {
             if (string.IsNullOrEmpty(Config.DeviceToken)) return;

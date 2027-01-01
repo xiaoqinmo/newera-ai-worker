@@ -121,4 +121,22 @@ namespace NewEraAI
         protected override void OnMouseEnter(EventArgs e) { Font = new Font(Font, FontStyle.Underline); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { Font = new Font(Font, FontStyle.Regular); base.OnMouseLeave(e); }
     }
+
+    /// <summary>1px 描边卡片容器（扁平风格，无阴影无圆角渐变）。</summary>
+    public class BorderPanel : Panel
+    {
+        public Color BorderColor { get; set; } = Theme.Line;
+        public BorderPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.White;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var pen = new Pen(BorderColor))
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+    }
 }
