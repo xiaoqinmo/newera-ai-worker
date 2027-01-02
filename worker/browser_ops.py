@@ -389,40 +389,17 @@ def _clean_url(url: str) -> str:
 
 
 _PW = None
-
-
-def _win_browser_exes():
-    """Windows 上系统已装的 Chrome / Edge 可执行文件（按优先顺序）。"""
-    out = []
-    if os.name != "nt":
-        return out
-    bases = [os.environ.get("ProgramFiles", r"C:\Program Files"),
-             os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-             os.environ.get("LOCALAPPDATA", "")]
-    rels = [r"Google\Chrome\Application\chrome.exe",
-            r"Microsoft\Edge\Application\msedge.exe"]
-    for b in bases:
-        if not b:
-            continue
-        for r in rels:
-            p = os.path.join(b, r)
-            if os.path.exists(p) and p not in out:
-                out.append(p)
-    return out
+_PW_TL = threading.local()
 
 
 def shared_playwright():
-    """整个工具机共用一个 Playwright 实例。
-
-    同步 API 在同一线程里不能并存两个实例：第二个 sync_playwright() 会撞上
-    第一个还在跑的 asyncio 循环，报 "Sync API inside the asyncio loop"。
-    """
-    global _PW
-    if _PW is None:
+    """每条执行线程各自持有一个 Playwright 实例（同步 API 不能跨线程使用）。"""
+    pw = getattr(_PW_TL, "pw", None)
+    if pw is None:
         from playwright.sync_api import sync_playwright
-        _PW = sync_playwright().start()
-    return _PW
-
+        pw = sync_playwright().start()
+        _PW_TL.pw = pw
+    return pw
 
 def _hint_text(page, limit=6):
     """列出当前页面上真实可交互元素的选择器，selector 超时时直接告诉模型。"""
@@ -493,9 +470,6 @@ class BrowserOps:
 
         env_headless = os.environ.get("BROWSER_HEADLESS", "1").strip().lower()
         headless = env_headless not in ("0", "false", "no", "off")
-        # 云电脑只有 7GB 内存：默认强制 headless，避免 Xvfb + 有头 Chrome 多标签把内存吃满（OOM exit 137）。
-        if os.environ.get("ALLOW_HEADED_BROWSER", "0").strip() != "1":
-            headless = True
         channel = os.environ.get("BROWSER_CHANNEL", "chrome").strip() or None
         attempts = []
         if channel:
@@ -513,12 +487,6 @@ class BrowserOps:
             attempts.append({"executable_path": exe, "headless": headless})
             if not headless:
                 attempts.append({"executable_path": exe, "headless": True})
-        # Windows 本地电脑：没有装 playwright 浏览器包，用系统自带的 Edge / Chrome
-        if os.name == "nt":
-            if channel != "msedge":
-                attempts.append({"channel": "msedge", "headless": headless})
-            for exe in _win_browser_exes():
-                attempts.append({"executable_path": exe, "headless": headless})
 
         seen = set()
         last = None
@@ -565,31 +533,25 @@ class BrowserOps:
         except Exception:
             pass
 
-    def _new_session(self, mobile=False):
+    def _new_session(self):
         self._ensure_browser()
-        # 同类型（桌面/手机）只保留一个会话，旧的先关掉，防止多上下文把内存吃满
-        for _sid, _s in list(self._sessions.items()):
-            if bool(_s.get("mobile")) == bool(mobile):
-                self._close_session(_sid)
         self._cleanup()
-        _ua_mobile = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
         ctx_kwargs = {
-            "viewport": {"width": 390, "height": 844} if mobile else {"width": 1366, "height": 768},
-            "screen": {"width": 390, "height": 844} if mobile else {"width": 1920, "height": 1080},
-            "user_agent": _ua_mobile if mobile else UA,
+            "viewport": {"width": 1366, "height": 768},
+            "screen": {"width": 1920, "height": 1080},
+            "user_agent": UA,
             "locale": "zh-CN",
             "timezone_id": "Asia/Shanghai",
             "color_scheme": "light",
             "device_scale_factor": 1,
-            "is_mobile": bool(mobile),
-            "has_touch": bool(mobile),
+            "is_mobile": False,
+            "has_touch": False,
             "java_script_enabled": True,
             "accept_downloads": False,
             "extra_http_headers": {
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Sec-CH-UA-Platform": '"Android"' if mobile else '"Windows"',
-                "Sec-CH-UA-Mobile": "?1" if mobile else "?0",
+                "Sec-CH-UA-Platform": '"Windows"',
+                "Sec-CH-UA-Mobile": "?0",
             },
         }
         try:
@@ -602,8 +564,7 @@ class BrowserOps:
         page.set_default_timeout(20000)
         page.set_default_navigation_timeout(30000)
         sid = "s_" + uuid.uuid4().hex[:12]
-        self._sessions[sid] = {"context": ctx, "page": page, "last": time.time(),
-                               "created": time.time(), "mobile": bool(mobile)}
+        self._sessions[sid] = {"context": ctx, "page": page, "last": time.time(), "created": time.time()}
         return sid, self._sessions[sid]
 
     def _get(self, sid):
@@ -658,32 +619,13 @@ class BrowserOps:
         url = _clean_url(params.get("url"))
         full_page = bool(params.get("full_page"))
         session_id = params.get("session_id")
-        want_mobile = bool(params.get("mobile"))
-        _reused = False
         if session_id:
             s = self._get(session_id)
             page = s["page"]
         else:
-            _same = [(sid, sess) for sid, sess in self._sessions.items()
-                     if bool(sess.get("mobile")) == want_mobile]
-            if _same:
-                session_id, s = max(_same, key=lambda kv: kv[1].get("last") or 0)
-                s["last"] = time.time()
-                page = s["page"]
-                _reused = True
-            else:
-                session_id, s = self._new_session(mobile=want_mobile)
-                page = s["page"]
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=int(params.get("timeout") or 30000))
-        except Exception:
-            if not _reused:
-                raise
-            # 旧页面崩溃/被关闭时自动重建一次
-            self._close_session(session_id)
-            session_id, s = self._new_session(mobile=want_mobile)
+            session_id, s = self._new_session()
             page = s["page"]
-            page.goto(url, wait_until="domcontentloaded", timeout=int(params.get("timeout") or 30000))
+        page.goto(url, wait_until="domcontentloaded", timeout=int(params.get("timeout") or 30000))
         self._after(page, int(params.get("wait_ms") or 1200))
         data, shot = self._snapshot(page, full_page=full_page)
         return {"ok": True, "action": "navigate", "session_id": session_id,
