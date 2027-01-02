@@ -1,9 +1,9 @@
 name: AI Browser Workers
-run-name: AI Worker ${{ inputs.os || 'linux' }} slot ${{ inputs.slots || 'all' }} / ${{ inputs.duration }}min
+run-name: AI Worker slot ${{ inputs.slots || 'all' }} / ${{ inputs.duration }}min
 
-# 新启年 AI 工具机群：Linux / Windows 共用 1-20 号槽位，默认 Linux
+# 新启年 AI 工具机群：20 台 Linux（Windows 已下线）
 # 每台机器跑自研工具服务（浏览器/终端/桌面/文件/页面验收/打包），
-# Linux 通过 SSH -R 映射到香港 25001-25020/35001-35010，Windows 映射到 26001-26020，
+# 通过 SSH -R 把 127.0.0.1:8080 反向映射到香港 VPS 的 25001-25020 端口，
 # 主站再经 SSH -L 调度。
 on:
   workflow_dispatch:
@@ -13,15 +13,7 @@ on:
         required: false
         default: "330"
       slots:
-        description: "只启动指定槽位（1-20，多个用逗号分隔；留空=全部）"
-        required: false
-        default: ""
-      os:
-        description: "系统：linux 或 windows（默认 linux）"
-        required: false
-        default: "linux"
-      preview_remote_port:
-        description: "内部参数：预览隧道远端端口（留空自动 18000+槽位）"
+        description: "只启动指定槽位（逗号分隔，留空=全部 1-20）"
         required: false
         default: ""
 
@@ -31,7 +23,6 @@ concurrency:
 
 jobs:
   linux:
-    if: ${{ (inputs.os || 'linux') != 'windows' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -45,17 +36,29 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 安装中文字体（避免浏览器截图出现方块字）
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk fonts-wqy-microhei fonts-wqy-zenhei fontconfig
-          fc-cache -f
-          fc-list :lang=zh | head -3
-
       - name: 安装工具机依赖
         run: |
           pip install --disable-pip-version-check -q -r worker/requirements.txt
-          # 浏览器统一使用无头模式与运行器预装 Chrome，不再安装整套桌面环境，启动更快、内存更省
+          sudo apt-get update
+          sudo apt-get install -y xvfb fluxbox scrot xdotool wmctrl xclip x11-apps mousepad pcmanfm galculator python3-tk imagemagick tesseract-ocr tesseract-ocr-chi-sim
+          # GitHub Ubuntu 运行器已预装 Google Chrome，直接复用；只有缺失时才补装
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            sudo rm -f /usr/share/keyrings/google-chrome.gpg
+            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable
+          fi
+
+      - name: 启动虚拟显示器
+        run: |
+          touch ~/.Xauthority
+          Xvfb :99 -screen 0 1920x1080x24 > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 fluxbox > /tmp/fluxbox.log 2>&1 &
+          echo "DISPLAY=:99" >> $GITHUB_ENV
+          echo "XAUTHORITY=$HOME/.Xauthority" >> $GITHUB_ENV
+          echo "BROWSER_HEADLESS=0" >> $GITHUB_ENV
 
       - name: 写入隧道密钥
         run: |
@@ -71,86 +74,12 @@ jobs:
           TUNNEL_PORT: ${{ secrets.TUNNEL_PORT }}
           MCP_SERVERS: none
           MCP_JOB_TIMEOUT: "150"
-          DURATION: ${{ github.event.inputs.duration || '330' }}
         run: |
           python worker/agent.py \
             --os linux \
             --slot ${{ matrix.slot }} \
-            --duration-min "$DURATION" \
+            --duration-min ${{ github.event.inputs.duration || '330' }} \
             --key ~/.ssh/ai_worker_tunnel \
-            --tunnel-host "$TUNNEL_HOST" \
-            --tunnel-port "$TUNNEL_PORT" \
+            --tunnel-host "${{ secrets.TUNNEL_HOST }}" \
+            --tunnel-port "${{ secrets.TUNNEL_PORT }}" \
             --tunnel-user "tunnel${{ matrix.slot }}"
-
-  windows:
-    if: ${{ inputs.os == 'windows' }}
-    runs-on: windows-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: ${{ fromJSON(inputs.slots != '' && format('[{0}]', inputs.slots) || '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]') }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装工具机依赖
-        shell: bash
-        run: |
-          python -m pip install --disable-pip-version-check -q --no-warn-script-location -r worker/requirements-windows.txt
-          # 补齐 Git Bash 默认缺少的常用命令：sshpass（密码 SSH/SCP 必需）、zip、unzip
-          mkdir -p /c/workspace/bin
-          if [ ! -x /c/workspace/bin/sshpass.exe ]; then
-            curl -fsSL --retry 3 --max-time 60 -o /c/workspace/bin/win-sshpass.zip \
-              https://github.com/chuccp/win-sshpass/releases/download/v1.0.2/win-sshpass-v1.0.2-amd64.zip
-            python -c "import zipfile; z=zipfile.ZipFile(r'C:\\workspace\\bin\\win-sshpass.zip'); n=next(x for x in z.namelist() if x.lower().endswith('win-sshpass.exe')); open(r'C:\\workspace\\bin\\sshpass.exe','wb').write(z.read(n))"
-            rm -f /c/workspace/bin/win-sshpass.zip
-          fi
-          /c/workspace/bin/sshpass.exe -V >/dev/null 2>&1 || /c/workspace/bin/sshpass.exe -h >/dev/null 2>&1 || true
-          if ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
-            choco install zip unzip -y --no-progress >/dev/null 2>&1 || true
-          fi
-          # 直接用 windows-latest 预装的 Python、Chrome/Edge、.NET csc 与 Go，不装浏览器包和桌面环境，启动更快
-
-      - name: 安装中文语言包与字体
-        shell: powershell
-        run: |
-          # 仓库自带 assets/fonts 中文包：装进系统字体并把区域设为 zh-CN，
-          # 保证 WinForms/GDI 程序与截图里的中文不会显示成方块。
-          powershell -ExecutionPolicy Bypass -NoProfile -File worker/install_zh.ps1
-          $f = 'C:\Windows\Fonts\NotoSansSC-Regular.otf'
-          if (Test-Path $f) { Write-Host "font ready: $f" } else { Write-Host "font missing, continue" }
-
-      - name: 写入隧道密钥
-        shell: bash
-        env:
-          TUNNEL_SSH_KEY: ${{ secrets.TUNNEL_SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$TUNNEL_SSH_KEY" | tr -d '\r' > ~/.ssh/ai_worker_tunnel
-          chmod 600 ~/.ssh/ai_worker_tunnel
-
-      - name: 运行工具机 Windows #${{ matrix.slot }}
-        shell: bash
-        env:
-          AI_WORKER_TOKEN: ${{ secrets.AI_WORKER_TOKEN }}
-          AI_UPLOAD_SECRET: ${{ secrets.AI_UPLOAD_SECRET }}
-          TUNNEL_HOST: ${{ secrets.TUNNEL_HOST }}
-          TUNNEL_PORT: ${{ secrets.TUNNEL_PORT }}
-          MCP_SERVERS: none
-          MCP_JOB_TIMEOUT: "150"
-          DURATION: ${{ github.event.inputs.duration || '330' }}
-          PREVIEW_REMOTE_PORT: ${{ github.event.inputs.preview_remote_port || '' }}
-          PYTHONUNBUFFERED: "1"
-          PYTHONUTF8: "1"
-        run: |
-          EXTRA_PREVIEW=""
-          if [ -n "$PREVIEW_REMOTE_PORT" ]; then EXTRA_PREVIEW="--preview-remote-port $PREVIEW_REMOTE_PORT"; fi
-          python worker/agent.py \
-            --os windows \
-            --slot ${{ matrix.slot }} \
-            --duration-min "$DURATION" \
-            --key "$USERPROFILE/.ssh/ai_worker_tunnel" \
-            --tunnel-host "$TUNNEL_HOST" \
-            --tunnel-port "$TUNNEL_PORT" \
-            --tunnel-user "tunnel${{ matrix.slot }}" \
-            $EXTRA_PREVIEW
